@@ -177,6 +177,78 @@ describe('Sync All application', () => {
 		});
 	});
 
+	it('keeps an earlier persisted person update when a later person fails normally', async () => {
+		const followed = [person('zebra', '20'), person('octocat', '10')];
+		let runtime: SettingsRuntimeState = ready(settings(followed));
+		const successfulSyncAt = '2026-09-23T12:00:00.000Z';
+		const executor: Pick<SyncPersonExecutor, 'execute'> = {
+			execute: vi
+				.fn<SyncPersonExecutor['execute']>()
+				.mockImplementationOnce(async ({ githubAccountId }) => {
+					const current = runtime;
+					if (current.kind !== 'ready')
+						throw new Error('settings unavailable');
+					runtime = ready({
+						...current.settings,
+						followedPeople: current.settings.followedPeople.map(
+							(followedPerson) =>
+								followedPerson.githubAccountId ===
+								githubAccountId
+									? {
+											...followedPerson,
+											syncState: {
+												...followedPerson.syncState,
+												lastSuccessfulSyncAt:
+													successfulSyncAt,
+											},
+										}
+									: followedPerson,
+						),
+					});
+					return {
+						result: { kind: 'updated' },
+						safeToContinue: true,
+						providerWideStop: false,
+					};
+				})
+				.mockResolvedValueOnce({
+					result: { kind: 'failed', reason: 'provider' },
+					safeToContinue: true,
+					providerWideStop: false,
+				}),
+		};
+		const application = new SyncAllApplication({
+			settings: { getSettingsState: () => runtime },
+			executor,
+			mutationGuard: { run: async (operation) => operation() },
+			now: () => successfulSyncAt,
+			isSupportedPlatform: () => true,
+		});
+
+		expect(await application.syncAll()).toEqual({
+			kind: 'completed',
+			outcomes: [
+				{ username: 'zebra', result: { kind: 'updated' } },
+				{
+					username: 'octocat',
+					result: { kind: 'failed', reason: 'provider' },
+				},
+			],
+		});
+		expect(runtime).toMatchObject({
+			kind: 'ready',
+			settings: {
+				followedPeople: [
+					{
+						username: 'zebra',
+						syncState: { lastSuccessfulSyncAt: successfulSyncAt },
+					},
+					{ username: 'octocat' },
+				],
+			},
+		});
+	});
+
 	it('stops after a newly persisted global policy boundary and counts remaining people as skipped', async () => {
 		const followed = [
 			person('zebra', '20'),
