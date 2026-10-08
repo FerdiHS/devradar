@@ -48,6 +48,7 @@ import {
 	createIssueCommentActivity,
 	createPullRequestReviewActivity,
 	createPushActivity,
+	type ValidationResult,
 } from '../src/domain/activity';
 import { renderNewPersonNote } from '../src/domain/person-note';
 
@@ -530,14 +531,7 @@ describe('DevRadarPlugin settings lifecycle', () => {
 			};
 		};
 		const github = composed.followApplication.dependencies.github;
-		const asActivity = <T>(
-			result:
-				| { readonly ok: true; readonly value: T }
-				| {
-						readonly ok: false;
-						readonly error: { readonly message: string };
-				  },
-		): T => {
+		const asActivity = <T>(result: ValidationResult<T>): T => {
 			if (!result.ok) throw new Error(result.error.message);
 			return result.value;
 		};
