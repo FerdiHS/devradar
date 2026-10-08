@@ -176,7 +176,7 @@ The MVP is local-first. It has no requirement for:
 
 Notes remain private unless the user independently publishes or synchronises their vault.
 
-Obsidian Desktop and Mobile are both MVP and product-support requirements. For the `v0.3.0` implementation slice, Desktop is the designated and required runtime-validation target, while Mobile remains an intended compatibility target rather than a runtime-validation closure gate. DevRadar should avoid unnecessary Node.js, Electron, and desktop-only APIs so that the supported workflow remains practical on mobile.
+Obsidian Desktop and Mobile are both MVP and product-support requirements. For the `v0.4.0` implementation candidate, Desktop is the designated and required runtime-validation target, while Mobile remains an intended compatibility target rather than a runtime-validation closure gate. DevRadar should avoid unnecessary Node.js, Electron, and desktop-only APIs so that the supported workflow remains practical on mobile.
 
 ## MVP success criteria
 
