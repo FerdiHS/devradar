@@ -261,7 +261,8 @@ retry may reuse it. Any property-only remnant is non-authoritative.
 ## Note-path changes
 
 In **Settings → DevRadar**, select a followed person under **Edit note
-destination**, enter the new path, and choose **Save note destination**.
+destination** and choose **Edit note destination**. Enter the new path and
+choose **Save note destination**.
 
 Changing a note path is an explicit reassociation of the future destination.
 Before committing the new path, validate uniqueness, inspect the destination,
@@ -278,7 +279,8 @@ that person until the user explicitly changes the configured path.
 ## Tracking-start changes
 
 In **Settings → DevRadar**, select a followed person under **Edit tracking
-start**, choose the new start, and choose **Save tracking start**.
+start** and choose **Edit tracking start**. Choose the new start and then
+**Save tracking start**.
 
 Tracking-start changes affect future retrieval eligibility only. They never
 prune recorded Markdown activity. The next sync can reconsider still-available
