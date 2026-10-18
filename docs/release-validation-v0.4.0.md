@@ -50,6 +50,22 @@ it passed after the test fixture could retain and process Markdown.
 | Activity families recorded from the public profile | None observed; `seenEvents` remained empty. Fixture tests cover event families, including Reviews and Comments, when the live run records none.                                                                                                                                                                                                                              |
 | Result and limitations                             | Migration and both sync commands passed for this profile. The live runs recorded no activity, so event rendering and family filtering were not observable. The management edit and unfollow/re-follow paths were not fully exercised in Desktop; fixture/composition tests provide that coverage. This is bounded macOS Desktop evidence only, with no Mobile runtime claim. |
 
-The release-status wording and platform claims in active documentation are
-checked against this record and the linked release state before Task #145 is
-completed.
+### Remaining lifecycle retry — 2026-10-19
+
+**Status: BLOCKED.** The named disposable vault had been cleared since the
+earlier run. The plugin was rebuilt at `c5772b1` and copied into that vault
+with a fresh V2 fixture and user-content sentinels. Its `main.js` hash matched
+the artifact recorded above. Obsidian Desktop 1.13.7 on macOS 26.6.2 recognized
+DevRadar in the installed-plugin list. Enabling it was blocked because the
+Mac was locked and the computer-control tool could not unlock it. The fixture
+remained schema V2; this retry establishes no new migration, sync, note-write,
+or management result. Manual unlock is required to continue the smoke.
+
+The Sync All composition assertion now checks the canonical rendered Push
+entry and its provider event ID are both absent when Pushes are disabled.
+The corrected test passed; a temporary regression that enabled Pushes only
+during Sync All failed at that assertion. `npm run check` passed with 20 test
+files and 617 tests, no lint errors, and successful typecheck and build.
+
+The remaining Desktop lifecycle check must pass before #144 is treated as
+complete. Platform claims remain limited to the observed Desktop paths.
