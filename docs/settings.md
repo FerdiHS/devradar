@@ -260,6 +260,9 @@ retry may reuse it. Any property-only remnant is non-authoritative.
 
 ## Note-path changes
 
+In **Settings → DevRadar**, select a followed person under **Edit note
+destination**, enter the new path, and choose **Save note destination**.
+
 Changing a note path is an explicit reassociation of the future destination.
 Before committing the new path, validate uniqueness, inspect the destination,
 and initialize or reuse it using the person-note rules.
@@ -274,11 +277,18 @@ that person until the user explicitly changes the configured path.
 
 ## Tracking-start changes
 
+In **Settings → DevRadar**, select a followed person under **Edit tracking
+start**, choose the new start, and choose **Save tracking start**.
+
 Tracking-start changes affect future retrieval eligibility only. They never
 prune recorded Markdown activity. The next sync can reconsider still-available
 history under the new boundary.
 
 ## Unfollow and re-follow
+
+In **Settings → DevRadar**, select the person under **Unfollow** and choose
+**Unfollow**. DevRadar asks for confirmation before changing settings;
+canceling makes no settings or note changes.
 
 Unfollowing removes the active followed-person record and its internal
 provider/sync/deduplication state. It preserves the Markdown note, managed

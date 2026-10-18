@@ -71,7 +71,7 @@ A user may later change a followed person's note path or tracking start time:
 - Moving the start time backwards only attempts to retrieve history that GitHub still exposes.
 - DevRadar must not imply that unavailable history has been recovered or that the resulting history is complete.
 
-Unfollowing a person stops future synchronisation but preserves their note and all activity already recorded.
+Unfollowing a person requires explicit confirmation, stops future synchronisation, and preserves their note and all activity already recorded.
 
 If an account becomes unavailable, deleted, renamed, suspended, private, or otherwise inaccessible, DevRadar must preserve existing notes and activity and report the failure clearly. The MVP must not infer username changes automatically.
 
