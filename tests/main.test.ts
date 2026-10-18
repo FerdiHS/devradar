@@ -50,7 +50,10 @@ import {
 	createPushActivity,
 	type ValidationResult,
 } from '../src/domain/activity';
-import { renderNewPersonNote } from '../src/domain/person-note';
+import {
+	renderActivityEntry,
+	renderNewPersonNote,
+} from '../src/domain/person-note';
 
 const EMPTY = {
 	schemaVersion: 3,
@@ -764,8 +767,11 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		oldNote = noteMarkdown.get(oldPath)!;
 		expect(oldNote).toContain('Pull-request review on [#7]');
 		expect(oldNote).toContain('Pull-request comment on [#8]');
-		expect(oldNote).not.toContain(
-			'Push to [octocat/hello-world] at feature',
+		expect(oldNote).not.toContain(renderActivityEntry(push2));
+		expect(
+			readySettings().followedPeople[0]?.syncState.seenEvents,
+		).not.toContainEqual(
+			expect.objectContaining({ id: push2.providerEventId }),
 		);
 		const beforeRepeatedSyncAll = oldNote;
 		expect(await syncAll()).toMatchObject({
