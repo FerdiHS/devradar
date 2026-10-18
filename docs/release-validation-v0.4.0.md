@@ -69,3 +69,23 @@ files and 617 tests, no lint errors, and successful typecheck and build.
 
 The remaining Desktop lifecycle check must pass before #144 is treated as
 complete. Platform claims remain limited to the observed Desktop paths.
+
+### Post-unlock continuation — 2026-10-19
+
+After manual unlock, the previously built plugin was enabled in the same
+disposable vault, with the unchanged plugin hash recorded above. The
+continuation checkout was `9197ca9`; only tests and docs changed after the
+recorded `c5772b1` build.
+The fresh V2 fixture migrated to V3. A saved-data comparison at approximately
+01:54 SGT confirmed every seeded field was preserved, including the original
+family selection, with Reviews and Comments still off. The seeded note was
+byte-identical to its pre-migration copy (SHA-256
+`6e25ed5e779cc4cdd459c35efc36e0cd513efd714e60c21bc4073c9fffb15bee`).
+
+**Status: BLOCKED after migration.** Computer control could read Obsidian's
+accessibility tree but failed to operate the remaining workflow reliably,
+returning `noWindowsAvailable`, `timeoutReached`, and a macOS screen-capture
+failure (`SCStreamErrorDomain`, code `-3811`). Reconnecting the control session
+and reopening the named vault restored window discovery but did not restore
+reliable input. No sync, saved management edit, or unfollow/re-follow result is
+claimed from this continuation. The remaining lifecycle gate is still open.
