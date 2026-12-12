@@ -41,7 +41,7 @@
 		"@types/node": "^22.20.5",
 		"esbuild": "0.28.2",
 		"eslint": "^9.39.5",
-		"eslint-plugin-obsidianmd": "^0.4.2",
+		"eslint-plugin-obsidianmd": "^0.6.0",
 		"globals": "^17.13.0",
 		"husky": "^9.1.7",
 		"jiti": "^2.7.0",
@@ -49,7 +49,7 @@
 		"obsidian": "1.14.4",
 		"prettier": "^3.9.10",
 		"typescript": "^6.0.3",
-		"typescript-eslint": "^8.71.0",
+		"typescript-eslint": "^8.75.0",
 		"vitest": "^5.1.0"
 	}
 }
