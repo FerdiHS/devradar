@@ -66,6 +66,7 @@ type ApprovalDecision = {
 };
 
 type ReleasePleaseWorkflow = {
+	permissions?: Record<string, string>;
 	jobs?: Record<
 		string,
 		| {
@@ -107,6 +108,10 @@ const approvalWorkflow = readFileSync(
 	join(repositoryRoot, '.github/workflows/release-please-approval.yml'),
 	'utf8',
 );
+const approvalWorkflowConfig = parse(approvalWorkflow) as ReleasePleaseWorkflow;
+const versionSyncWorkflowConfig = parse(
+	versionSyncWorkflow,
+) as ReleasePleaseWorkflow;
 const approvalPolicy = readFileSync(
 	join(repositoryRoot, '.github/scripts/release-please-approval.mjs'),
 	'utf8',
@@ -117,6 +122,14 @@ const RELEASE_PLEASE_BODY = `${RELEASE_PLEASE_MARKER} See [documentation](https:
 const APPROVAL_WORKFLOW_PATH = '.github/workflows/release-please-approval.yml';
 const APPROVAL_WORKFLOW_NAME = 'Release Please approval';
 const APPROVAL_WORKFLOW_EVENT = 'pull_request_target';
+
+function appTokenSteps(workflow: ReleasePleaseWorkflow) {
+	return Object.values(workflow.jobs ?? {})
+		.flatMap((job) => job?.steps ?? [])
+		.filter((step) =>
+			step.uses?.startsWith('actions/create-github-app-token@'),
+		);
+}
 
 function validWorkflowRun(override: Partial<WorkflowRun> = {}): WorkflowRun {
 	return {
@@ -1749,11 +1762,7 @@ describe('Release Please approval shell steps', () => {
 
 describe('Release Please workflow contracts', () => {
 	it('uses the configured App Client ID for both Release Please tokens', () => {
-		const tokenSteps = Object.values(releasePleaseWorkflow.jobs ?? {})
-			.flatMap((job) => job?.steps ?? [])
-			.filter((step) =>
-				step.uses?.startsWith('actions/create-github-app-token@'),
-			);
+		const tokenSteps = appTokenSteps(releasePleaseWorkflow);
 
 		expect(tokenSteps).toHaveLength(2);
 		for (const step of tokenSteps) {
@@ -1766,6 +1775,49 @@ describe('Release Please workflow contracts', () => {
 			expect(step.with).not.toHaveProperty('app-id');
 		}
 	});
+
+	it.each([
+		{
+			name: 'approval',
+			workflow: approvalWorkflowConfig,
+			workflowPermissions: {
+				actions: 'read',
+				contents: 'read',
+				'pull-requests': 'read',
+				checks: 'read',
+				statuses: 'read',
+			},
+			tokenInputs: {
+				'client-id': '${{ vars.RELEASE_PLEASE_APP_CLIENT_ID }}',
+				'private-key': '${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}',
+				'permission-contents': 'write',
+				'permission-issues': 'write',
+				'permission-pull-requests': 'write',
+			},
+		},
+		{
+			name: 'version-sync',
+			workflow: versionSyncWorkflowConfig,
+			workflowPermissions: {
+				contents: 'read',
+				'pull-requests': 'read',
+			},
+			tokenInputs: {
+				'client-id': '${{ vars.RELEASE_PLEASE_APP_CLIENT_ID }}',
+				'private-key': '${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}',
+				'permission-contents': 'write',
+			},
+		},
+	])(
+		'uses Client ID without changing $name workflow permissions',
+		({ workflow, workflowPermissions, tokenInputs }) => {
+			expect(workflow.permissions).toEqual(workflowPermissions);
+
+			const tokenSteps = appTokenSteps(workflow);
+			expect(tokenSteps).toHaveLength(1);
+			expect(tokenSteps[0]?.with).toEqual(tokenInputs);
+		},
+	);
 
 	it('keeps the approval workflow and policy safeguards', () => {
 		expect(approvalWorkflow).toContain('pull_request_target');
