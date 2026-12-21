@@ -592,6 +592,15 @@ describe('DevRadarPlugin settings lifecycle', () => {
 				ref: 'refs/heads/feature',
 			}),
 		);
+		const reviewBeforeTrackingStart = asActivity(
+			createPullRequestReviewActivity({
+				providerEventId: '209',
+				timestamp: '2026-08-22T12:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 11,
+				reviewId: 508,
+			}),
+		);
 		const review3 = asActivity(
 			createPullRequestReviewActivity({
 				providerEventId: '206',
@@ -819,6 +828,7 @@ describe('DevRadarPlugin settings lifecycle', () => {
 			review2,
 			comment2,
 			push2,
+			reviewBeforeTrackingStart,
 			review3,
 			comment3,
 			push3,
@@ -833,6 +843,16 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		);
 		expect(newNoteAfterSync).toContain('Pull-request review on [#9]');
 		expect(newNoteAfterSync).toContain('Issue comment on [#10]');
+		expect(newNoteAfterSync).not.toContain(
+			renderActivityEntry(reviewBeforeTrackingStart),
+		);
+		expect(
+			readySettings().followedPeople[0]?.syncState.seenEvents,
+		).not.toContainEqual(
+			expect.objectContaining({
+				id: reviewBeforeTrackingStart.providerEventId,
+			}),
+		);
 		expect(newNoteAfterSync).not.toContain('Pull-request review on [#7]');
 		expect(newNoteAfterSync).not.toContain('Pull-request comment on [#8]');
 		expect(newNoteAfterSync).not.toContain('Push to [octocat/hello-world]');
