@@ -7,10 +7,10 @@ evidence before publication; it does not declare v0.4.0 published.
 
 ## Status and limits
 
-- The Release Please PR [#147](https://github.com/FerdiHS/devradar/pull/147)
-  is open and unmerged as of 2026-10-08 (Asia/Singapore).
-- GitHub Issue [#138](https://github.com/FerdiHS/devradar/issues/138) remains a
-  separate release workflow prerequisite.
+- As of 2026-12-21, GitHub Issue
+  [#138](https://github.com/FerdiHS/devradar/issues/138) is closed, and the
+  Release Please PR [#147](https://github.com/FerdiHS/devradar/pull/147)
+  remains open and unmerged. Publication of v0.4.0 is still pending.
 - Automated checks use sanitized deterministic fixtures and make no live
   GitHub requests.
 - The Desktop smoke below covers only its recorded Obsidian Desktop build and
