@@ -104,7 +104,16 @@ function expectV2Failure(
 
 describe('settings schema migration', () => {
 	it('migrates V1 losslessly and adds the canonical default selection', () => {
+		const person = validPerson({
+			syncState: {
+				lastAttemptAt: '2026-08-20T10:00:00.000Z',
+				lastSuccessfulSyncAt: '2026-08-20T11:00:00.000Z',
+				seenEvents: [{ id: '123', createdAt: PROVIDER_TIME }],
+				github: { pollNotBefore: '2026-08-20T13:00:00.000Z' },
+			},
+		});
 		const input = validSettings({
+			followedPeople: [person],
 			githubRequestPolicy: {
 				rateLimitNotBefore: '2026-08-21T00:00:00.000Z',
 			},
@@ -277,20 +286,33 @@ describe('schema-v2 persisted validation', () => {
 		}
 	});
 
-	it('migrates V2 selections to V3 and keeps strict future-schema handling', () => {
-		expect(
-			parsePersistedSettings(
-				validSettingsV2({ enabledActivityFamilies: ['issue'] }),
-				NOW,
-			),
-		).toEqual({
+	it('migrates V2 follow and provider state to V3 with its selected families', () => {
+		const person = validPerson({
+			syncState: {
+				lastAttemptAt: '2026-08-20T10:00:00.000Z',
+				lastSuccessfulSyncAt: '2026-08-20T11:00:00.000Z',
+				seenEvents: [{ id: '123', createdAt: PROVIDER_TIME }],
+				github: { pollNotBefore: '2026-08-20T13:00:00.000Z' },
+			},
+		});
+		const input = validSettingsV2({
+			followedPeople: [person],
+			githubRequestPolicy: {
+				rateLimitNotBefore: '2026-08-21T00:00:00.000Z',
+			},
+			enabledActivityFamilies: ['pull-request', 'issue'],
+		});
+		expect(parsePersistedSettings(input, NOW)).toEqual({
 			ok: true,
 			value: {
 				needsMigration: true,
 				settings: {
 					schemaVersion: 3,
-					followedPeople: [validPerson()],
-					enabledActivityFamilies: ['issue'],
+					followedPeople: [person],
+					githubRequestPolicy: {
+						rateLimitNotBefore: '2026-08-21T00:00:00.000Z',
+					},
+					enabledActivityFamilies: ['pull-request', 'issue'],
 				},
 			},
 		});

@@ -71,7 +71,7 @@ A user may later change a followed person's note path or tracking start time:
 - Moving the start time backwards only attempts to retrieve history that GitHub still exposes.
 - DevRadar must not imply that unavailable history has been recovered or that the resulting history is complete.
 
-Unfollowing a person stops future synchronisation but preserves their note and all activity already recorded.
+Unfollowing a person requires explicit confirmation, stops future synchronisation, and preserves their note and all activity already recorded.
 
 If an account becomes unavailable, deleted, renamed, suspended, private, or otherwise inaccessible, DevRadar must preserve existing notes and activity and report the failure clearly. The MVP must not infer username changes automatically.
 
@@ -176,7 +176,7 @@ The MVP is local-first. It has no requirement for:
 
 Notes remain private unless the user independently publishes or synchronises their vault.
 
-Obsidian Desktop and Mobile are both MVP and product-support requirements. For the `v0.3.0` implementation slice, Desktop is the designated and required runtime-validation target, while Mobile remains an intended compatibility target rather than a runtime-validation closure gate. DevRadar should avoid unnecessary Node.js, Electron, and desktop-only APIs so that the supported workflow remains practical on mobile.
+Obsidian Desktop and Mobile are both MVP and product-support requirements. For the `v0.4.0` implementation candidate, Desktop is the designated and required runtime-validation target, while Mobile remains an intended compatibility target rather than a runtime-validation closure gate. DevRadar should avoid unnecessary Node.js, Electron, and desktop-only APIs so that the supported workflow remains practical on mobile.
 
 ## MVP success criteria
 

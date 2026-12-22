@@ -3,7 +3,7 @@
 ## Purpose and authority
 
 This document is the normative architecture for DevRadar's people-first MVP
-and its `v0.3.0` implementation slice. It assigns architectural ownership and
+and its `v0.4.0` implementation candidate. It assigns architectural ownership and
 integration boundaries; it does not require empty source directories or
 prescribe concrete application port shapes, classes, or implementation
 interfaces.
@@ -298,12 +298,13 @@ across the vault and persisted settings.
 ## Compatibility and MVP slice
 
 DevRadar remains an intended Obsidian Desktop and Mobile product target and
-declares `isDesktopOnly: false`. For the `v0.3.0` implementation slice, Desktop
+declares `isDesktopOnly: false`. For the `v0.4.0` implementation candidate, Desktop
 is the designated and required runtime-validation target; Mobile is a
 compatibility target, not a runtime-validation closure gate. A capability-
 specific Desktop PASS makes only that capability eligible for later downstream
 production integration; it does not itself enable production behavior or
-authorize an equivalent Mobile path. The unauthenticated MVP uses Obsidian's
+authorize an equivalent Mobile path. The local v0.4.0 validation record
+documents the exercised Desktop paths and their limits. The unauthenticated MVP uses Obsidian's
 `requestUrl()` with documented GitHub REST APIs. Runtime code must remain browser-compatible:
 it excludes Node.js filesystem APIs, Electron-only APIs, shell execution, and
 desktop-only dependencies, authentication, private-data access, GraphQL,

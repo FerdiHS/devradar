@@ -41,7 +41,19 @@ vi.mock('obsidian', () => ({
 import DevRadarPlugin from '../src/main';
 import type { SyncOneResult } from '../src/application/sync-one';
 import type { SyncAllResult } from '../src/application/sync-all';
-import { ACTIVITY_FAMILIES } from '../src/domain/activity';
+import type { NotePersistence } from '../src/application/note-persistence';
+import type { GitHubAdapter } from '../src/adapters/github';
+import {
+	ACTIVITY_FAMILIES,
+	createIssueCommentActivity,
+	createPullRequestReviewActivity,
+	createPushActivity,
+	type ValidationResult,
+} from '../src/domain/activity';
+import {
+	renderActivityEntry,
+	renderNewPersonNote,
+} from '../src/domain/person-note';
 
 const EMPTY = {
 	schemaVersion: 3,
@@ -502,6 +514,389 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		expect(saveData.mock.calls[0]?.[0]).toMatchObject({
 			followedPeople: [{ githubAccountId: '583231', notePath: 'new.md' }],
 		});
+	});
+
+	it('composes management and selected activity families across Sync One and Sync All', async () => {
+		const plugin = fakePlugin(async () => EMPTY);
+		await plugin.onload();
+
+		const composed = plugin as unknown as {
+			followApplication: {
+				dependencies: { github: GitHubAdapter; notes: NotePersistence };
+			};
+			syncOneApplication: {
+				syncOne: (selection: {
+					githubAccountId: string;
+				}) => Promise<SyncOneResult>;
+			};
+			syncAllApplication: {
+				syncAll: () => Promise<SyncAllResult>;
+			};
+		};
+		const github = composed.followApplication.dependencies.github;
+		const asActivity = <T>(result: ValidationResult<T>): T => {
+			if (!result.ok) throw new Error(result.error.message);
+			return result.value;
+		};
+		const push1 = asActivity(
+			createPushActivity({
+				providerEventId: '200',
+				timestamp: '2026-08-20T00:00:00Z',
+				repository: 'octocat/hello-world',
+				ref: 'refs/heads/main',
+			}),
+		);
+		const review1 = asActivity(
+			createPullRequestReviewActivity({
+				providerEventId: '201',
+				timestamp: '2026-08-21T00:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 5,
+				reviewId: 501,
+			}),
+		);
+		const comment1 = asActivity(
+			createIssueCommentActivity({
+				providerEventId: '202',
+				timestamp: '2026-08-22T00:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 6,
+				target: 'issue',
+				commentId: 502,
+			}),
+		);
+		const review2 = asActivity(
+			createPullRequestReviewActivity({
+				providerEventId: '203',
+				timestamp: '2026-08-24T00:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 7,
+				reviewId: 503,
+			}),
+		);
+		const comment2 = asActivity(
+			createIssueCommentActivity({
+				providerEventId: '204',
+				timestamp: '2026-08-24T01:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 8,
+				target: 'pull-request',
+				commentId: 504,
+			}),
+		);
+		const push2 = asActivity(
+			createPushActivity({
+				providerEventId: '205',
+				timestamp: '2026-08-24T02:00:00Z',
+				repository: 'octocat/hello-world',
+				ref: 'refs/heads/feature',
+			}),
+		);
+		const reviewBeforeTrackingStart = asActivity(
+			createPullRequestReviewActivity({
+				providerEventId: '209',
+				timestamp: '2026-08-22T12:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 11,
+				reviewId: 508,
+			}),
+		);
+		const review3 = asActivity(
+			createPullRequestReviewActivity({
+				providerEventId: '206',
+				timestamp: '2026-08-25T00:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 9,
+				reviewId: 506,
+			}),
+		);
+		const comment3 = asActivity(
+			createIssueCommentActivity({
+				providerEventId: '207',
+				timestamp: '2026-08-25T01:00:00Z',
+				repository: 'octocat/hello-world',
+				number: 10,
+				target: 'issue',
+				commentId: 507,
+			}),
+		);
+		const push3 = asActivity(
+			createPushActivity({
+				providerEventId: '208',
+				timestamp: '2026-08-25T02:00:00Z',
+				repository: 'octocat/hello-world',
+				ref: 'refs/heads/next',
+			}),
+		);
+		let activityFeed = [push1, review1, comment1];
+		const noteMarkdown = new Map<string, string>();
+		const notes = composed.followApplication.dependencies.notes;
+		vi.spyOn(notes, 'prepareAssociation').mockImplementation(
+			async (path, identity, transform) => {
+				const current = noteMarkdown.get(path);
+				if (current === undefined) {
+					const created = renderNewPersonNote(identity);
+					if (!created.ok)
+						throw new Error('invalid in-memory note identity');
+					noteMarkdown.set(path, created.value);
+					return { kind: 'created' };
+				}
+				const association = transform(current);
+				if (association.kind === 'reject')
+					return {
+						kind: 'failed',
+						error: {
+							kind: 'transform-rejection',
+							error: association.error,
+						},
+					};
+				if (association.kind === 'reuse') return { kind: 'reused' };
+				noteMarkdown.set(path, association.markdown);
+				return { kind: 'initialized' };
+			},
+		);
+		vi.spyOn(notes, 'read').mockImplementation(async (path) => {
+			const markdown = noteMarkdown.get(path);
+			return markdown === undefined
+				? { kind: 'failed', error: { kind: 'missing-target' } }
+				: { kind: 'read', markdown };
+		});
+		vi.spyOn(notes, 'process').mockImplementation(
+			async (path, transform) => {
+				const current = noteMarkdown.get(path);
+				if (current === undefined)
+					return {
+						kind: 'failed',
+						error: { kind: 'missing-target' },
+					};
+				const result = transform(current);
+				if (result.kind === 'reject')
+					return {
+						kind: 'failed',
+						error: {
+							kind: 'transform-rejection',
+							error: result.error,
+						},
+					};
+				noteMarkdown.set(path, result.markdown);
+				return {
+					kind: result.markdown === current ? 'unchanged' : 'changed',
+				};
+			},
+		);
+		vi.spyOn(github, 'resolveIdentity').mockResolvedValue({
+			kind: 'success',
+			requestAttempted: true,
+			data: { username: 'octocat', githubAccountId: '583231' },
+			policy: {},
+		});
+		vi.spyOn(github, 'retrieveEvents').mockImplementation(async () => ({
+			kind: 'success',
+			requestAttempted: true,
+			policy: {},
+			data: { activities: activityFeed },
+		}));
+		const readySettings = () => {
+			const state = plugin.getSettingsState();
+			if (state.kind !== 'ready')
+				throw new Error('expected ready settings');
+			return state.settings;
+		};
+		const syncOne = () =>
+			composed.syncOneApplication.syncOne({
+				githubAccountId: '583231',
+			});
+		const syncAll = () => composed.syncAllApplication.syncAll();
+		const addUserContent = (markdown: string) =>
+			markdown.replace(
+				'<!-- devradar:begin',
+				'Personal note before the managed section.\n\n<!-- devradar:begin',
+			) + '\n\nPersonal note after the managed section.';
+		const count = (markdown: string, pattern: RegExp) =>
+			Array.from(markdown.matchAll(pattern)).length;
+
+		await expect(
+			plugin.follow({
+				username: 'octocat',
+				notePath: 'People/octocat.md',
+				trackingStart: { mode: 'available-recent' },
+			}),
+		).resolves.toMatchObject({
+			kind: 'followed',
+			noteDisposition: 'created',
+		});
+		const oldPath = 'People/octocat.md';
+		const afterFollow = noteMarkdown.get(oldPath);
+		if (!afterFollow) throw new Error('follow did not create its note');
+		noteMarkdown.set(oldPath, addUserContent(afterFollow));
+
+		expect(readySettings().enabledActivityFamilies).toEqual([
+			'push',
+			'pull-request',
+			'issue',
+		]);
+		expect(await syncOne()).toEqual({ kind: 'updated' });
+		let oldNote = noteMarkdown.get(oldPath)!;
+		expect(oldNote).toContain('Personal note before the managed section.');
+		expect(oldNote).toContain('Personal note after the managed section.');
+		expect(oldNote).toContain('Push to [octocat/hello-world]');
+		expect(oldNote).not.toContain('Pull-request review on');
+		expect(oldNote).not.toContain('Issue comment on');
+		expect(readySettings().followedPeople[0]?.syncState.seenEvents).toEqual(
+			[{ id: '200', createdAt: push1.timestamp }],
+		);
+
+		await expect(
+			plugin.saveActivityFamilies(['pull-request-review', 'comment']),
+		).resolves.toMatchObject({ kind: 'saved' });
+		expect(readySettings().enabledActivityFamilies).toEqual([
+			'pull-request-review',
+			'comment',
+		]);
+		expect(await syncOne()).toEqual({ kind: 'updated' });
+		oldNote = noteMarkdown.get(oldPath)!;
+		expect(oldNote).toContain('Pull-request review on [#5]');
+		expect(oldNote).toContain('Issue comment on [#6]');
+		expect(count(oldNote, /^- `[^`]+` — Pull-request review/gm)).toBe(1);
+		expect(count(oldNote, /^- `[^`]+` — Issue comment/gm)).toBe(1);
+		expect(readySettings().followedPeople[0]?.syncState.seenEvents).toEqual(
+			expect.arrayContaining([
+				{ id: '200', createdAt: push1.timestamp },
+				{ id: '201', createdAt: review1.timestamp },
+				{ id: '202', createdAt: comment1.timestamp },
+			]),
+		);
+
+		activityFeed = [push1, review1, comment1, review2, comment2, push2];
+		const syncAllResult = await syncAll();
+		expect(syncAllResult).toMatchObject({
+			kind: 'completed',
+			outcomes: [{ username: 'octocat', result: { kind: 'updated' } }],
+		});
+		oldNote = noteMarkdown.get(oldPath)!;
+		expect(oldNote).toContain('Pull-request review on [#7]');
+		expect(oldNote).toContain('Pull-request comment on [#8]');
+		expect(oldNote).not.toContain(renderActivityEntry(push2));
+		expect(
+			readySettings().followedPeople[0]?.syncState.seenEvents,
+		).not.toContainEqual(
+			expect.objectContaining({ id: push2.providerEventId }),
+		);
+		const beforeRepeatedSyncAll = oldNote;
+		expect(await syncAll()).toMatchObject({
+			kind: 'completed',
+			outcomes: [{ result: { kind: 'unchanged' } }],
+		});
+		expect(noteMarkdown.get(oldPath)).toBe(beforeRepeatedSyncAll);
+
+		const stateBeforeManagement = readySettings();
+		const personBeforeManagement = stateBeforeManagement.followedPeople[0];
+		if (!personBeforeManagement)
+			throw new Error('expected followed person before management edits');
+		await expect(
+			plugin.changeTrackingStart('583231', {
+				mode: 'from-date',
+				at: '2026-08-23T00:00:00.000Z',
+			}),
+		).resolves.toMatchObject({ kind: 'updated' });
+		expect(readySettings().followedPeople[0]?.syncState).toEqual(
+			personBeforeManagement.syncState,
+		);
+
+		const newPath = 'People/octocat-current.md';
+		const oldNoteBeforeDestinationChange = noteMarkdown.get(oldPath)!;
+		await expect(
+			plugin.changeNotePath('583231', newPath),
+		).resolves.toMatchObject({
+			kind: 'updated',
+			notePath: newPath,
+			noteDisposition: 'created',
+		});
+		expect(readySettings().followedPeople[0]).toMatchObject({
+			notePath: newPath,
+			syncState: personBeforeManagement.syncState,
+		});
+		expect(noteMarkdown.get(oldPath)).toBe(oldNoteBeforeDestinationChange);
+		const newNote = noteMarkdown.get(newPath);
+		if (!newNote)
+			throw new Error('destination change did not prepare a note');
+		noteMarkdown.set(newPath, addUserContent(newNote));
+		activityFeed = [
+			push1,
+			review1,
+			comment1,
+			review2,
+			comment2,
+			push2,
+			reviewBeforeTrackingStart,
+			review3,
+			comment3,
+			push3,
+		];
+		expect(await syncOne()).toEqual({ kind: 'updated' });
+		const newNoteAfterSync = noteMarkdown.get(newPath)!;
+		expect(newNoteAfterSync).toContain(
+			'Personal note before the managed section.',
+		);
+		expect(newNoteAfterSync).toContain(
+			'Personal note after the managed section.',
+		);
+		expect(newNoteAfterSync).toContain('Pull-request review on [#9]');
+		expect(newNoteAfterSync).toContain('Issue comment on [#10]');
+		expect(newNoteAfterSync).not.toContain(
+			renderActivityEntry(reviewBeforeTrackingStart),
+		);
+		expect(
+			readySettings().followedPeople[0]?.syncState.seenEvents,
+		).not.toContainEqual(
+			expect.objectContaining({
+				id: reviewBeforeTrackingStart.providerEventId,
+			}),
+		);
+		expect(newNoteAfterSync).not.toContain('Pull-request review on [#7]');
+		expect(newNoteAfterSync).not.toContain('Pull-request comment on [#8]');
+		expect(newNoteAfterSync).not.toContain('Push to [octocat/hello-world]');
+		expect(noteMarkdown.get(oldPath)).toBe(oldNoteBeforeDestinationChange);
+
+		const oldNoteBeforeUnfollow = noteMarkdown.get(oldPath)!;
+		const newNoteBeforeUnfollow = noteMarkdown.get(newPath)!;
+		await expect(plugin.unfollow('583231')).resolves.toEqual({
+			kind: 'unfollowed',
+			username: 'octocat',
+		});
+		expect(readySettings().followedPeople).toEqual([]);
+		expect(noteMarkdown.get(oldPath)).toBe(oldNoteBeforeUnfollow);
+		expect(noteMarkdown.get(newPath)).toBe(newNoteBeforeUnfollow);
+
+		await expect(
+			plugin.follow({
+				username: 'octocat',
+				notePath: oldPath,
+				trackingStart: {
+					mode: 'from-date',
+					at: '2026-08-23T00:00:00.000Z',
+				},
+			}),
+		).resolves.toMatchObject({
+			kind: 'followed',
+			noteDisposition: 'reused',
+		});
+		expect(noteMarkdown.get(oldPath)).toBe(oldNoteBeforeUnfollow);
+		expect(await syncOne()).toEqual({ kind: 'updated' });
+		oldNote = noteMarkdown.get(oldPath)!;
+		expect(count(oldNote, /^- `[^`]+` — Pull-request review/gm)).toBe(3);
+		expect(
+			count(oldNote, /^- `[^`]+` — (?:Issue|Pull-request) comment/gm),
+		).toBe(3);
+		const canonicalEntries = oldNote
+			.split('\n')
+			.filter((line) => line.startsWith('- `'));
+		expect(new Set(canonicalEntries).size).toBe(canonicalEntries.length);
+		expect(oldNote).toContain('Personal note before the managed section.');
+		expect(oldNote).toContain('Personal note after the managed section.');
+		const afterRefollowSync = oldNote;
+		expect(await syncOne()).toEqual({ kind: 'unchanged' });
+		expect(noteMarkdown.get(oldPath)).toBe(afterRefollowSync);
 	});
 
 	it('keeps recovery state and exposes retry after a reset write failure', async () => {

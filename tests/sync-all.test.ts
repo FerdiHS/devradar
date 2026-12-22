@@ -1,12 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApplicationMutationGuard } from '../src/application/mutation-guard';
+import type {
+	CurrentContentTransform,
+	NotePersistence,
+	NoteProcessResult,
+} from '../src/application/note-persistence';
 import { SyncAllApplication } from '../src/application/sync-all';
 import type { SettingsRuntimeState } from '../src/application/settings';
 import type {
 	SyncPersonExecution,
 	SyncPersonExecutor,
 } from '../src/application/sync-person';
-import { ACTIVITY_FAMILIES } from '../src/domain/activity';
+import { SyncPersonExecutor as RealSyncPersonExecutor } from '../src/application/sync-person';
+import { ACTIVITY_FAMILIES, createIssueActivity } from '../src/domain/activity';
+import { renderNewPersonNote } from '../src/domain/person-note';
 import {
 	createEmptyPersonSyncState,
 	type DevRadarSettingsV3,
@@ -175,6 +182,132 @@ describe('Sync All application', () => {
 				{ username: 'owl', result: { kind: 'unchanged' } },
 			],
 		});
+	});
+
+	it('keeps a real earlier sync update when a later person fails normally', async () => {
+		const followed = [person('zebra', '20'), person('octocat', '10')];
+		const successfulSyncAt = '2026-09-23T12:00:00.000Z';
+		const initial = settings(followed);
+		let runtime: SettingsRuntimeState = ready(initial);
+		const settingsAuthority = {
+			getSettingsState: () => runtime,
+			saveCandidateWithinMutation: async (
+				candidate: DevRadarSettingsV3,
+			) => {
+				runtime = ready(candidate);
+				return { kind: 'saved' as const, settings: candidate };
+			},
+		};
+		const activity = createIssueActivity({
+			providerEventId: '100',
+			timestamp: '2026-09-23T11:00:00Z',
+			repository: 'zebra/project',
+			number: '5',
+			title: 'A successful earlier update',
+			action: 'opened',
+		});
+		if (!activity.ok) throw new Error(activity.error.message);
+		const noteMarkdown = new Map<string, string>();
+		for (const followedPerson of followed) {
+			const rendered = renderNewPersonNote({
+				username: followedPerson.username,
+				githubId: followedPerson.githubAccountId,
+			});
+			if (!rendered.ok) throw new Error(rendered.error.kind);
+			noteMarkdown.set(followedPerson.notePath, rendered.value);
+		}
+		const notes: Pick<NotePersistence, 'read' | 'process'> = {
+			read: async (path) => {
+				const markdown = noteMarkdown.get(path);
+				return markdown === undefined
+					? { kind: 'failed', error: { kind: 'missing-target' } }
+					: { kind: 'read', markdown };
+			},
+			process: async <T>(
+				path: string,
+				transform: CurrentContentTransform<T>,
+			): Promise<NoteProcessResult<T>> => {
+				const markdown = noteMarkdown.get(path);
+				if (markdown === undefined)
+					return {
+						kind: 'failed',
+						error: { kind: 'missing-target' },
+					};
+				const result = transform(markdown);
+				if (result.kind === 'reject')
+					return {
+						kind: 'failed',
+						error: {
+							kind: 'transform-rejection',
+							error: result.error,
+						},
+					};
+				if (result.markdown === markdown) return { kind: 'unchanged' };
+				noteMarkdown.set(path, result.markdown);
+				return { kind: 'changed' };
+			},
+		};
+		const executor = new RealSyncPersonExecutor({
+			settings: settingsAuthority,
+			github: {
+				retrieveEvents: async ({ username }) =>
+					username === 'zebra'
+						? {
+								kind: 'success',
+								requestAttempted: true,
+								data: { activities: [activity.value] },
+								policy: {},
+							}
+						: {
+								kind: 'person-failure',
+								requestAttempted: true,
+								failure: { category: 'transport' },
+								policy: {},
+							},
+			},
+			notes,
+			now: () => successfulSyncAt,
+			isSupportedPlatform: () => true,
+		});
+		const application = new SyncAllApplication({
+			settings: settingsAuthority,
+			executor,
+			mutationGuard: { run: async (operation) => operation() },
+			now: () => successfulSyncAt,
+			isSupportedPlatform: () => true,
+		});
+
+		expect(await application.syncAll()).toEqual({
+			kind: 'completed',
+			outcomes: [
+				{ username: 'zebra', result: { kind: 'updated' } },
+				{
+					username: 'octocat',
+					result: { kind: 'failed', reason: 'provider' },
+				},
+			],
+		});
+		expect(runtime).toMatchObject({
+			kind: 'ready',
+			settings: {
+				followedPeople: [
+					{
+						username: 'zebra',
+						syncState: {
+							lastSuccessfulSyncAt: successfulSyncAt,
+							seenEvents: [{ id: '100' }],
+						},
+					},
+					{
+						username: 'octocat',
+						syncState: { lastAttemptAt: successfulSyncAt },
+					},
+				],
+			},
+		});
+		expect(noteMarkdown.get('People/zebra.md')).toContain(
+			'A successful earlier update',
+		);
 	});
 
 	it('stops after a newly persisted global policy boundary and counts remaining people as skipped', async () => {

@@ -6,7 +6,9 @@ DevRadar is a local-first Obsidian plugin for following selected GitHub users an
 
 The current implementation slice lets users follow selected GitHub users, choose a global subset of Pushes, Pull requests, Pull-request reviews, Issues, and Comments, and manually sync one person or all followed people. GitHub activity history is recent, limited, delayed, and non-exhaustive; DevRadar does not provide real-time activity collection.
 
-**Platform support:** For the `v0.3.0` implementation slice, Obsidian Desktop is the designated and required runtime-validation target. Obsidian Mobile remains an intended compatibility target; iOS and Android runtime behavior is not claimed as validated.
+In **Settings → DevRadar**, use **Edit tracking start** or **Edit note destination** to update an existing follow. A destination change prepares the new note for future activity and preserves the old note and its history. **Unfollow** asks for confirmation and preserves all notes and recorded activity. Reviews and Comments remain off until selected; save the global selection with **Save activity filters**.
+
+**Platform support:** The current `v0.4.0` implementation is Desktop-only. On Obsidian Mobile, settings persistence and Sync One/Sync All are disabled. Mobile remains a future compatibility target pending capability validation; iOS and Android runtime behavior is not validated. See the [local release validation record](docs/release-validation-v0.4.0.md) for the exercised Desktop paths and their limits.
 
 ## Development
 
