@@ -1880,4 +1880,24 @@ describe('Release Please workflow contracts', () => {
 			/git push "\$PUSH_URL" "HEAD:refs\/heads\/\$\{HEAD_REF\}"/,
 		);
 	});
+
+	it('triggers version sync for release PR recovery events', () => {
+		const workflow = parse(versionSyncWorkflow) as {
+			on?: {
+				pull_request_target?: {
+					branches?: string[];
+					types?: string[];
+				};
+			};
+		};
+		const pullRequestTarget = workflow.on?.pull_request_target;
+
+		expect(pullRequestTarget?.branches).toEqual(['main']);
+		expect(pullRequestTarget?.types).toEqual([
+			'opened',
+			'reopened',
+			'synchronize',
+			'ready_for_review',
+		]);
+	});
 });
