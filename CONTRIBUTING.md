@@ -81,6 +81,29 @@ fix --force`.
 - Keep historical `versions.json` entries intact; only the current version entry should change.
 - Release Please metadata is synchronized automatically by the trusted workflow.
 
+The public-repository GitHub Actions policy must explicitly allow `pull_request_target`
+for `.github/workflows/release-please-version-sync.yml` and
+`.github/workflows/release-please-approval.yml`. Allow both
+`ferdihs-release-please[bot]` and `FerdiHS` as triggering actors. A code pull
+request does not change repository Actions settings; a maintainer must verify
+this policy in GitHub.
+
+### Recovering a Release Please version sync
+
+For PR #147 or another release pull request whose metadata sync did not run:
+
+1. Confirm the Actions policy above is active for both workflows and actors.
+2. Dispatch the Release Please workflow on `main`, then inspect the release
+   pull request head and the resulting version-sync run.
+3. If regeneration did not produce a qualifying version-sync run, `FerdiHS`
+   can close and reopen the release pull request after confirming the actor is
+   allowed by the policy. Reopening emits the supported `reopened` event.
+4. Reopening clears `release: ready`. Review the synced head and wait for both
+   Node.js CI jobs to pass before applying a fresh `release: ready` approval.
+
+The sync recovery does not publish a release. Release publication remains
+subject to the normal reviewed and approved pull request merge.
+
 ### Initial Release Please bootstrap
 
 Release Please normally creates or updates a release pull request when `main` receives a releasable Conventional Commit, such as:

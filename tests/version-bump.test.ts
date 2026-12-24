@@ -1,16 +1,31 @@
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+	copyFileSync,
+	mkdtempSync,
+	readFileSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { writeJsonIfChanged } from '../version-bump-core.mjs';
 
-const scriptPath = join(process.cwd(), 'version-bump.mjs');
+const repositoryRoot = process.cwd();
+const scriptPath = join(repositoryRoot, 'version-bump.mjs');
 
 function run(mode: 'sync' | 'check', cwd: string) {
 	return execFileSync(process.execPath, [scriptPath, mode], {
 		cwd,
 		stdio: 'pipe',
+	});
+}
+
+function runNpmVersionCheck(cwd: string) {
+	return spawnSync('npm run version:check', {
+		cwd,
+		encoding: 'utf8',
+		shell: true,
 	});
 }
 
@@ -22,10 +37,31 @@ function makeFixture({
 	versions?: Record<string, string>;
 } = {}) {
 	const cwd = mkdtempSync(join(tmpdir(), 'devradar-version-bump-'));
+	const rootPackage = JSON.parse(
+		readFileSync(join(repositoryRoot, 'package.json'), 'utf8'),
+	) as { scripts?: Record<string, string> };
+	const versionCheckScript = rootPackage.scripts?.['version:check'];
+
+	if (!versionCheckScript) {
+		throw new Error('package.json scripts.version:check is required');
+	}
+
+	copyFileSync(scriptPath, join(cwd, 'version-bump.mjs'));
+	copyFileSync(
+		join(repositoryRoot, 'version-bump-core.mjs'),
+		join(cwd, 'version-bump-core.mjs'),
+	);
 
 	writeFileSync(
 		join(cwd, 'package.json'),
-		JSON.stringify({ version: '0.0.2' }, null, '\t'),
+		JSON.stringify(
+			{
+				version: '0.0.2',
+				scripts: { 'version:check': versionCheckScript },
+			},
+			null,
+			'\t',
+		),
 	);
 	writeFileSync(
 		join(cwd, 'manifest.json'),
@@ -113,6 +149,34 @@ describe('version-bump CLI', () => {
 		});
 
 		expect(() => run('check', cwd)).not.toThrow();
+	});
+
+	it('npm run version:check accepts aligned fixture metadata', () => {
+		const cwd = makeFixture({
+			manifestVersion: '0.0.2',
+			versions: {
+				'0.0.1': '1.0.0',
+				'0.0.2': '1.0.0',
+			},
+		});
+		const result = runNpmVersionCheck(cwd);
+
+		expect(result.error).toBeUndefined();
+		expect(result.status).toBe(0);
+	});
+
+	it('npm run version:check rejects a missing active mapping', () => {
+		const cwd = makeFixture({
+			manifestVersion: '0.0.2',
+			versions: { '0.0.1': '1.0.0' },
+		});
+		const result = runNpmVersionCheck(cwd);
+
+		expect(result.error).toBeUndefined();
+		expect(result.status).not.toBe(0);
+		expect(`${result.stdout}\n${result.stderr}`).toContain(
+			'versions.json entry for 0.0.2 must be 1.0.0',
+		);
 	});
 
 	it('check fails when manifest.json is out of sync', () => {
