@@ -22,9 +22,10 @@ function run(mode: 'sync' | 'check', cwd: string) {
 }
 
 function runNpmVersionCheck(cwd: string) {
-	return spawnSync('npm', ['run', 'version:check'], {
+	return spawnSync('npm run version:check', {
 		cwd,
 		encoding: 'utf8',
+		shell: true,
 	});
 }
 
