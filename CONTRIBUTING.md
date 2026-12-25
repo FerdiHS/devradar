@@ -158,6 +158,10 @@ Put `Closes #N` in the pull-request body, not the title; use `Related to #N` for
 
 Normal pull requests are unaffected. Approval is tied to the exact head, and failed validation or merging requires the label to be applied again.
 
+Release automation requires the repository variable `RELEASE_PLEASE_APP_CLIENT_ID` and the `RELEASE_PLEASE_APP_PRIVATE_KEY` secret. Keep the legacy `RELEASE_PLEASE_APP_ID` variable until a separate workflow-reference scan confirms no consumers; do not remove it as part of this migration.
+
+These privileged workflows use `pull_request_target`, so pull-request validation runs the base-branch workflow definition and checks the changed definitions statically. Verify authentication on the next natural qualifying workflow run. The approval token runs only through the guarded approval job, so never apply `release: ready` solely for testing. Version-sync runs only for a qualifying Release Please pull request; do not create or change one solely for testing. Record deferred runtime validation and confirm it on the next safe natural run before closing the work.
+
 ## Git hooks
 
 Husky owns the local Git hooks for this repository.
