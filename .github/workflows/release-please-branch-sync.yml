@@ -1,0 +1,295 @@
+name: Release Please branch sync
+
+on:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+    pull-requests: read
+
+concurrency:
+    group: release-please-branch-sync
+    cancel-in-progress: false
+
+jobs:
+    sync:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - name: Guard dispatch ref and actors
+              env:
+                  DISPATCH_REF: ${{ github.ref }}
+                  ACTOR: ${{ github.actor }}
+                  TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+              run: |
+                  set -euo pipefail
+
+                  if [ "$DISPATCH_REF" != 'refs/heads/main' ]; then
+                      echo 'Release Please branch sync can only run from main.'
+                      exit 1
+                  fi
+
+                  if [ "$ACTOR" != 'FerdiHS' ] || [ "$TRIGGERING_ACTOR" != 'FerdiHS' ]; then
+                      echo 'Release Please branch sync can only be dispatched or rerun by FerdiHS.'
+                      exit 1
+                  fi
+
+            - name: Checkout trusted main
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+              with:
+                  ref: refs/heads/main
+                  persist-credentials: false
+
+            - name: Find and validate the release pull request
+              id: preflight
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  REPOSITORY: ${{ github.repository }}
+                  RELEASE_PLEASE_APP_SLUG: ${{ vars.RELEASE_PLEASE_APP_SLUG }}
+                  RELEASE_PLEASE_HEAD_REF: release-please--branches--main--components--devradar
+                  RELEASE_PLEASE_MARKER: This PR was generated with [Release Please](https://github.com/googleapis/release-please).
+              run: |
+                  set -euo pipefail
+
+                  if [ -z "$RELEASE_PLEASE_APP_SLUG" ]; then
+                      echo 'The Release Please App slug is not configured.'
+                      exit 1
+                  fi
+
+                  pulls="$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100")"
+                  candidate_input="$(jq -cn \
+                      --arg repository "$REPOSITORY" \
+                      --arg headRef "$RELEASE_PLEASE_HEAD_REF" \
+                      --arg authorLogin "${RELEASE_PLEASE_APP_SLUG}[bot]" \
+                      --arg marker "$RELEASE_PLEASE_MARKER" \
+                      --argjson pulls "$pulls" \
+                      '{ pulls: $pulls, expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }')"
+                  candidate="$(node .github/scripts/release-please-branch-sync.mjs candidate <<<"$candidate_input")"
+                  candidate_status="$(jq -r '.status' <<<"$candidate")"
+
+                  if [ "$candidate_status" = 'missing' ]; then
+                      echo 'No open Release Please pull request needs synchronization.' >> "$GITHUB_STEP_SUMMARY"
+                      printf 'action=noop\n' >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  if [ "$candidate_status" != 'candidate' ]; then
+                      echo "Refusing to sync an ${candidate_status} Release Please candidate."
+                      exit 1
+                  fi
+
+                  pull_request="$(jq -c '.pullRequest' <<<"$candidate")"
+                  main_ref="$(gh api "repos/${REPOSITORY}/git/ref/heads/main")"
+                  base_sha="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$main_ref")"
+                  head_sha="$(jq -er '.head.sha' <<<"$pull_request")"
+                  comparison="$(gh api "repos/${REPOSITORY}/compare/${base_sha}...${head_sha}")"
+                  decision_input="$(jq -cn \
+                      --arg observedBaseSha "$base_sha" \
+                      --argjson pullRequest "$pull_request" \
+                      --argjson comparison "$comparison" \
+                      '{ pullRequest: $pullRequest, observedBaseSha: $observedBaseSha, comparison: $comparison }')"
+                  decision="$(node .github/scripts/release-please-branch-sync.mjs decide <<<"$decision_input")"
+
+                  case "$(jq -r '.status' <<<"$decision")" in
+                      current)
+                          echo 'The Release Please pull request already includes current main; no update was needed.' >> "$GITHUB_STEP_SUMMARY"
+                          printf 'action=noop\n' >> "$GITHUB_OUTPUT"
+                          exit 0
+                          ;;
+                      refuse-approved)
+                          echo 'The Release Please pull request has release: ready. Remove approval, review the pull request, then dispatch again.'
+                          exit 1
+                          ;;
+                      update)
+                          original_pull_request_path="${RUNNER_TEMP}/release-please-original-pull-request.json"
+                          printf '%s\n' "$pull_request" > "$original_pull_request_path"
+                          printf 'action=update\n' >> "$GITHUB_OUTPUT"
+                          printf 'pull_number=%s\n' "$(jq -r '.pullNumber' <<<"$decision")" >> "$GITHUB_OUTPUT"
+                          printf 'expected_head_sha=%s\n' "$(jq -r '.expectedHeadSha' <<<"$decision")" >> "$GITHUB_OUTPUT"
+                          printf 'observed_base_sha=%s\n' "$(jq -r '.observedBaseSha' <<<"$decision")" >> "$GITHUB_OUTPUT"
+                          printf 'original_pull_request_path=%s\n' "$original_pull_request_path" >> "$GITHUB_OUTPUT"
+                          ;;
+                      *)
+                          echo 'The Release Please pull request state could not be validated.'
+                          exit 1
+                          ;;
+                  esac
+
+            - name: Create scoped GitHub App token
+              id: app-token
+              if: ${{ steps.preflight.outputs.action == 'update' }}
+              uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+              with:
+                  client-id: ${{ vars.RELEASE_PLEASE_APP_CLIENT_ID }}
+                  private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+                  permission-contents: write
+                  permission-pull-requests: write
+
+            - name: Revalidate and request branch update
+              id: update
+              if: ${{ steps.preflight.outputs.action == 'update' }}
+              env:
+                  GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                  API_URL: ${{ github.api_url }}
+                  REPOSITORY: ${{ github.repository }}
+                  RELEASE_PLEASE_APP_SLUG: ${{ vars.RELEASE_PLEASE_APP_SLUG }}
+                  RELEASE_PLEASE_HEAD_REF: release-please--branches--main--components--devradar
+                  RELEASE_PLEASE_MARKER: This PR was generated with [Release Please](https://github.com/googleapis/release-please).
+                  PR_NUMBER: ${{ steps.preflight.outputs.pull_number }}
+                  EXPECTED_HEAD_SHA: ${{ steps.preflight.outputs.expected_head_sha }}
+                  OBSERVED_BASE_SHA: ${{ steps.preflight.outputs.observed_base_sha }}
+                  ORIGINAL_PR_PATH: ${{ steps.preflight.outputs.original_pull_request_path }}
+              run: |
+                  set -euo pipefail
+
+                  pulls="$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100")"
+                  candidate_input="$(jq -cn \
+                      --arg repository "$REPOSITORY" \
+                      --arg headRef "$RELEASE_PLEASE_HEAD_REF" \
+                      --arg authorLogin "${RELEASE_PLEASE_APP_SLUG}[bot]" \
+                      --arg marker "$RELEASE_PLEASE_MARKER" \
+                      --argjson pulls "$pulls" \
+                      '{ pulls: $pulls, expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }')"
+                  candidate="$(node .github/scripts/release-please-branch-sync.mjs candidate <<<"$candidate_input")"
+                  if [ "$(jq -r '.status' <<<"$candidate")" != 'candidate' ]; then
+                      echo 'The Release Please pull request changed or is no longer unique; refusing to update.'
+                      exit 1
+                  fi
+
+                  pull_request="$(jq -c '.pullRequest' <<<"$candidate")"
+                  original_pull_request="$(cat "$ORIGINAL_PR_PATH")"
+                  if [ "$(jq -r '.number' <<<"$pull_request")" != "$PR_NUMBER" ] || \
+                      [ "$(jq -r '.head.sha' <<<"$pull_request")" != "$EXPECTED_HEAD_SHA" ]; then
+                      echo 'The Release Please pull request head changed after preflight; dispatch again.'
+                      exit 1
+                  fi
+
+                  main_ref="$(gh api "repos/${REPOSITORY}/git/ref/heads/main")"
+                  current_base_sha="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$main_ref")"
+                  if [ "$current_base_sha" != "$OBSERVED_BASE_SHA" ]; then
+                      echo 'main advanced after preflight; dispatch again to validate the new base.'
+                      exit 1
+                  fi
+
+                  comparison="$(gh api "repos/${REPOSITORY}/compare/${OBSERVED_BASE_SHA}...${EXPECTED_HEAD_SHA}")"
+                  decision_input="$(jq -cn \
+                      --arg observedBaseSha "$OBSERVED_BASE_SHA" \
+                      --argjson pullRequest "$pull_request" \
+                      --argjson comparison "$comparison" \
+                      '{ pullRequest: $pullRequest, observedBaseSha: $observedBaseSha, comparison: $comparison }')"
+                  decision="$(node .github/scripts/release-please-branch-sync.mjs decide <<<"$decision_input")"
+                  decision_status="$(jq -r '.status' <<<"$decision")"
+                  if [ "$decision_status" = 'current' ]; then
+                      echo 'The pull request became current during preflight; no update was needed.' >> "$GITHUB_STEP_SUMMARY"
+                      printf 'update_accepted=false\n' >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  if [ "$decision_status" = 'refuse-approved' ]; then
+                      echo 'The Release Please pull request has release: ready. The branch was not updated.'
+                      exit 1
+                  fi
+                  if [ "$decision_status" != 'update' ]; then
+                      echo 'The Release Please pull request state changed or could not be validated.'
+                      exit 1
+                  fi
+
+                  response_path="$(mktemp "${RUNNER_TEMP}/release-please-update-response.XXXXXX")"
+                  trap 'rm -f "$response_path"' EXIT
+                  if ! response_status="$(curl --silent --show-error --connect-timeout 10 --max-time 30 --output "$response_path" --write-out '%{http_code}' \
+                      --request PUT \
+                      --header "Accept: application/vnd.github+json" \
+                      --header "Authorization: Bearer ${GH_TOKEN}" \
+                      --header 'X-GitHub-Api-Version: 2022-11-28' \
+                      --data "{\"expected_head_sha\":\"${EXPECTED_HEAD_SHA}\"}" \
+                      "${API_URL}/repos/${REPOSITORY}/pulls/${PR_NUMBER}/update-branch")"; then
+                      echo 'The GitHub branch update request failed before a response was received.'
+                      exit 1
+                  fi
+
+                  case "$response_status" in
+                      202) ;;
+                      403)
+                          echo 'GitHub denied permission to update the Release Please branch.'
+                          exit 1
+                          ;;
+                      422)
+                          echo 'GitHub rejected the expected head SHA or branch update; this may indicate a stale head or conflict. No retry was made.'
+                          exit 1
+                          ;;
+                      *)
+                          echo "GitHub returned HTTP ${response_status} for the branch update. No retry was made."
+                          exit 1
+                          ;;
+                  esac
+
+                  printf 'update_accepted=true\n' >> "$GITHUB_OUTPUT"
+
+            - name: Verify branch update completion
+              if: ${{ steps.update.outputs.update_accepted == 'true' }}
+              env:
+                  GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                  REPOSITORY: ${{ github.repository }}
+                  RELEASE_PLEASE_APP_SLUG: ${{ vars.RELEASE_PLEASE_APP_SLUG }}
+                  RELEASE_PLEASE_HEAD_REF: release-please--branches--main--components--devradar
+                  RELEASE_PLEASE_MARKER: This PR was generated with [Release Please](https://github.com/googleapis/release-please).
+                  OBSERVED_BASE_SHA: ${{ steps.preflight.outputs.observed_base_sha }}
+                  ORIGINAL_PR_PATH: ${{ steps.preflight.outputs.original_pull_request_path }}
+              run: |
+                  set -euo pipefail
+
+                  original_pull_request="$(cat "$ORIGINAL_PR_PATH")"
+                  for attempt in {1..10}; do
+                      sleep 2
+                      pulls="$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100")"
+                      candidate_input="$(jq -cn \
+                          --arg repository "$REPOSITORY" \
+                          --arg headRef "$RELEASE_PLEASE_HEAD_REF" \
+                          --arg authorLogin "${RELEASE_PLEASE_APP_SLUG}[bot]" \
+                          --arg marker "$RELEASE_PLEASE_MARKER" \
+                          --argjson pulls "$pulls" \
+                          '{ pulls: $pulls, expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }')"
+                      candidate="$(node .github/scripts/release-please-branch-sync.mjs candidate <<<"$candidate_input")"
+                      if [ "$(jq -r '.status' <<<"$candidate")" != 'candidate' ]; then
+                          echo 'The original Release Please pull request is no longer the unique qualifying candidate.'
+                          exit 1
+                      fi
+
+                      updated_pull_request="$(jq -c '.pullRequest' <<<"$candidate")"
+                      main_ref="$(gh api "repos/${REPOSITORY}/git/ref/heads/main")"
+                      current_base_sha="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$main_ref")"
+                      updated_head_sha="$(jq -er '.head.sha' <<<"$updated_pull_request")"
+                      comparison='{}'
+                      if [ "$updated_head_sha" != "$(jq -r '.head.sha' <<<"$original_pull_request")" ]; then
+                          comparison="$(gh api "repos/${REPOSITORY}/compare/${OBSERVED_BASE_SHA}...${updated_head_sha}")"
+                      fi
+                      verify_input="$(jq -cn \
+                          --arg observedBaseSha "$OBSERVED_BASE_SHA" \
+                          --arg currentBaseSha "$current_base_sha" \
+                          --argjson originalPullRequest "$original_pull_request" \
+                          --argjson updatedPullRequest "$updated_pull_request" \
+                          --argjson comparison "$comparison" \
+                          '{ observedBaseSha: $observedBaseSha, currentBaseSha: $currentBaseSha, originalPullRequest: $originalPullRequest, updatedPullRequest: $updatedPullRequest, comparison: $comparison }')"
+                      verification="$(node .github/scripts/release-please-branch-sync.mjs verify <<<"$verify_input")"
+
+                      case "$(jq -r '.status' <<<"$verification")" in
+                          complete)
+                              echo 'Release Please branch synchronization completed and includes the observed main revision.' >> "$GITHUB_STEP_SUMMARY"
+                              exit 0
+                              ;;
+                          pending) ;;
+                          approval-present)
+                              echo 'The update was accepted while release: ready appeared. Review the new head and apply fresh approval only after CI passes.'
+                              exit 1
+                              ;;
+                          base-moved)
+                              echo 'main advanced while the branch update was running. The branch may need a new manual synchronization.'
+                              exit 1
+                              ;;
+                          *)
+                              echo 'The updated branch identity or ancestry could not be verified. Review the pull request and dispatch again if needed.'
+                              exit 1
+                              ;;
+                      esac
+                  done
+
+                  echo 'GitHub accepted the update request but the branch did not reach a verified synchronized state before timeout.'
+                  exit 1

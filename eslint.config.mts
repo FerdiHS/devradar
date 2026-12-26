@@ -26,6 +26,7 @@ export default defineConfig(
 						'manifest.json',
 						'version-bump-core.mjs',
 						'.github/scripts/release-please-approval.mjs',
+						'.github/scripts/release-please-branch-sync.mjs',
 					],
 				},
 				tsconfigRootDir: import.meta.dirname,
@@ -38,6 +39,7 @@ export default defineConfig(
 		files: [
 			'version-bump-core.mjs',
 			'.github/scripts/release-please-approval.mjs',
+			'.github/scripts/release-please-branch-sync.mjs',
 		],
 		languageOptions: {
 			globals: {
