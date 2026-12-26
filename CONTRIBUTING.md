@@ -121,6 +121,11 @@ not mean the update finished. For a failure, review the current pull request
 and `main` state before dispatching again. Do not blindly retry a stale or
 conflicting update.
 
+GitHub cannot make the final `release: ready` check and branch update atomic. If
+approval races with the request, the existing exact-head approval invalidation
+still applies; treat any post-update approval warning as a stop and review the
+updated head and CI before applying fresh approval.
+
 After a successful update, let the existing metadata version-sync and CI
 workflows run. Review the new head and all checks, then apply a fresh
 `release: ready` approval only when the pull request is ready. This workflow
