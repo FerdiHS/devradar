@@ -104,6 +104,35 @@ For PR #147 or another release pull request whose metadata sync did not run:
 The sync recovery does not publish a release. Release publication remains
 subject to the normal reviewed and approved pull request merge.
 
+### Release Please branch synchronization
+
+Use the **Release Please branch sync** workflow from the Actions page when the
+existing Release Please pull request needs current `main` commits that did not
+produce new release notes. Dispatch it on `main` as `FerdiHS`; only `FerdiHS`
+can rerun it. The workflow updates only the unique qualifying Release Please
+pull request, using GitHub's branch update API with the expected head SHA.
+
+If no qualifying pull request exists or its branch already includes `main`, the
+workflow reports a no-op. It refuses an ambiguous or invalid candidate, a pull
+request with `release: ready`, a changed head or base, an API error, a conflict,
+or a timeout. After an update request is accepted, wait for the workflow to
+verify that the head includes the observed `main` commit; HTTP 202 alone does
+not mean the update finished. For a failure, review the current pull request
+and `main` state before dispatching again. Do not blindly retry a stale or
+conflicting update.
+
+GitHub cannot make the final `release: ready` check and branch update atomic. If
+approval races with the request, the existing exact-head approval invalidation
+still applies; treat any post-update approval warning as a stop and review the
+updated head and CI before applying fresh approval.
+
+After a successful update, let the existing metadata version-sync and CI
+workflows run. Review the new head and all checks, then apply a fresh
+`release: ready` approval only when the pull request is ready. This workflow
+merges `main` into the existing Release Please branch; it does not sync
+`manifest.json` or `versions.json`, approve or merge the pull request, or
+publish a release.
+
 ### Initial Release Please bootstrap
 
 Release Please normally creates or updates a release pull request when `main` receives a releasable Conventional Commit, such as:

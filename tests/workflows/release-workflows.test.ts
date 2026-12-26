@@ -73,6 +73,9 @@ type ReleasePleaseWorkflow = {
 				steps?: Array<{
 					uses?: string;
 					with?: Record<string, unknown>;
+					if?: string;
+					name?: string;
+					run?: string;
 				}>;
 		  }
 		| undefined
@@ -90,8 +93,66 @@ type ApprovalShellFixture = {
 	scenario: string;
 };
 
+type BranchSyncShellFixture = {
+	callsPath: string;
+	curlCallsPath: string;
+	directory: string;
+	outputPath: string;
+	summaryPath: string;
+};
+
+type BranchSyncPullRequest = {
+	number: number;
+	state: string;
+	draft: boolean;
+	body: string;
+	base: { ref: string; sha: string; repo: { full_name: string } };
+	head: { ref: string; sha: string; repo: { full_name: string } };
+	user: { login: string };
+	labels: Array<{ name: string }>;
+};
+
+type BranchSyncExpected = {
+	repository: string;
+	baseRef: string;
+	headRef: string;
+	authorLogin: string;
+	marker: string;
+};
+
+type BranchComparison = {
+	status: string;
+	ahead_by: number;
+	behind_by: number;
+	base_commit: { sha: string };
+	head_commit: { sha: string };
+};
+
+type BranchSyncPolicy = {
+	findReleasePleaseCandidate: (
+		pulls: unknown,
+		expected: BranchSyncExpected,
+	) => { status: string; pullRequest?: BranchSyncPullRequest };
+	decideBranchUpdate: (
+		pullRequest: BranchSyncPullRequest,
+		input: { observedBaseSha: string; comparison: BranchComparison },
+	) => { status: string; [key: string]: unknown };
+	verifyBranchUpdate: (input: {
+		originalPullRequest: BranchSyncPullRequest;
+		updatedPullRequest: BranchSyncPullRequest;
+		observedBaseSha: string;
+		currentBaseSha: string;
+		comparison: BranchComparison;
+	}) => { status: string };
+};
+
 const evaluateReleaseApproval =
 	importedEvaluateReleaseApproval as EvaluateReleaseApproval;
+const importedBranchSyncPolicy: unknown =
+	// @ts-expect-error The trusted workflow helper intentionally has no TypeScript declaration.
+	await import('../../.github/scripts/release-please-branch-sync.mjs');
+const { decideBranchUpdate, findReleasePleaseCandidate, verifyBranchUpdate } =
+	importedBranchSyncPolicy as BranchSyncPolicy;
 
 const repositoryRoot = process.cwd();
 const releasePleaseWorkflow = parse(
@@ -112,6 +173,17 @@ const approvalWorkflowConfig = parse(approvalWorkflow) as ReleasePleaseWorkflow;
 const versionSyncWorkflowConfig = parse(
 	versionSyncWorkflow,
 ) as ReleasePleaseWorkflow;
+const branchSyncWorkflow = readFileSync(
+	join(repositoryRoot, '.github/workflows/release-please-branch-sync.yml'),
+	'utf8',
+);
+const branchSyncWorkflowConfig = parse(
+	branchSyncWorkflow,
+) as ReleasePleaseWorkflow & {
+	name?: string;
+	on?: Record<string, unknown>;
+	concurrency?: { group?: string; 'cancel-in-progress'?: boolean };
+};
 const approvalPolicy = readFileSync(
 	join(repositoryRoot, '.github/scripts/release-please-approval.mjs'),
 	'utf8',
@@ -246,6 +318,19 @@ function readWorkflowOutputs(path: string) {
 		operational_failure: outputs.operational_failure ?? '',
 		reason: outputs.reason ?? '',
 	};
+}
+
+function readWorkflowOutputMap(path: string) {
+	return Object.fromEntries(
+		readFileSync(path, 'utf8')
+			.trim()
+			.split('\n')
+			.filter(Boolean)
+			.map((line) => {
+				const separator = line.indexOf('=');
+				return [line.slice(0, separator), line.slice(separator + 1)];
+			}),
+	);
 }
 
 function createApprovalShellFixture(scenario: string) {
@@ -468,6 +553,138 @@ esac
 	};
 }
 
+function createBranchSyncShellFixture() {
+	const directory = mkdtempSync(join(tmpdir(), 'devradar-branch-sync-'));
+	const binDirectory = join(directory, 'bin');
+	const callsPath = join(directory, 'gh-calls.log');
+	const curlCallsPath = join(directory, 'curl-calls.log');
+	const outputPath = join(directory, 'output.txt');
+	const summaryPath = join(directory, 'summary.txt');
+
+	mkdirSync(binDirectory);
+	const ghScript = [
+		'#!/bin/bash',
+		'set -euo pipefail',
+		'printf \'%s\\n\' "$*" >> "$GH_CALLS"',
+		'case "$*" in',
+		"  *'pulls?state=open&per_page=100'*)",
+		'    if [ "$GH_SCENARIO" = \'missing\' ]; then',
+		"      printf '%s\\n' '[[]]'",
+		'    elif [ "$GH_SCENARIO" = \'changed-head\' ] || [ "$GH_SCENARIO" = \'poll-complete\' ] || [ "$GH_SCENARIO" = \'approval-present\' ]; then',
+		'      printf \'%s\\n\' "$FAKE_UPDATED_PRS_JSON"',
+		'    else',
+		'      printf \'%s\\n\' "$FAKE_PRS_JSON"',
+		'    fi',
+		'    ;;',
+		"  *'git/ref/heads/main'*)",
+		'    if [ "$GH_SCENARIO" = \'poll-base-moved\' ]; then',
+		'      printf \'%s\\n\' "$FAKE_MOVED_BASE_JSON"',
+		'    else',
+		'      printf \'%s\\n\' "$FAKE_BASE_JSON"',
+		'    fi',
+		'    ;;',
+		"  *'/compare/'*)",
+		'    if [ "$GH_SCENARIO" = \'api-failure\' ]; then',
+		"      echo 'HTTP 503' >&2",
+		'      exit 1',
+		'    fi',
+		'    if [ "$GH_SCENARIO" = \'current\' ]; then',
+		'      printf \'%s\\n\' "$FAKE_CURRENT_COMPARISON_JSON"',
+		'    elif [ "$GH_SCENARIO" = \'poll-complete\' ]; then',
+		'      printf \'%s\\n\' "$FAKE_UPDATED_COMPARISON_JSON"',
+		'    else',
+		'      printf \'%s\\n\' "$FAKE_COMPARISON_JSON"',
+		'    fi',
+		'    ;;',
+		'  *)',
+		'    echo "Unexpected gh call: $*" >&2',
+		'    exit 2',
+		'    ;;',
+		'esac',
+	].join('\n');
+	writeFileSync(join(binDirectory, 'gh'), ghScript, { mode: 0o755 });
+	const curlScript = [
+		'#!/bin/bash',
+		'set -euo pipefail',
+		'printf \'%s\\n\' "$*" >> "$CURL_CALLS"',
+		'while [ "$#" -gt 0 ]; do',
+		'  if [ "$1" = \'--output\' ]; then',
+		'    : > "$2"',
+		'    shift 2',
+		'  else',
+		'    shift',
+		'  fi',
+		'done',
+		'if [ "$CURL_TRANSPORT_FAIL" = \'true\' ]; then',
+		'  exit 7',
+		'fi',
+		'printf \'%s\' "$CURL_STATUS"',
+	].join('\n');
+	writeFileSync(join(binDirectory, 'curl'), curlScript, { mode: 0o755 });
+	writeFileSync(join(binDirectory, 'sleep'), '#!/bin/bash\nexit 0\n', {
+		mode: 0o755,
+	});
+	writeFileSync(callsPath, '');
+	writeFileSync(curlCallsPath, '');
+
+	return { callsPath, curlCallsPath, directory, outputPath, summaryPath };
+}
+
+function branchSyncEnvironment(
+	fixture: BranchSyncShellFixture,
+	overrides: Record<string, string | undefined> = {},
+) {
+	const pullRequest = validBranchSyncPullRequest();
+	const updatedPullRequest = validBranchSyncPullRequest({
+		head: { ...pullRequest.head, sha: BRANCH_SYNC_UPDATED_SHA },
+	});
+	const comparison = branchComparison();
+	const currentComparison = branchComparison({
+		status: 'ahead',
+		ahead_by: 4,
+		behind_by: 0,
+	});
+	const updatedComparison = branchComparison({
+		status: 'ahead',
+		ahead_by: 5,
+		behind_by: 0,
+		head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
+	});
+
+	return testEnvironment({
+		PATH: `${join(fixture.directory, 'bin')}:${process.env.PATH ?? ''}`,
+		GH_CALLS: fixture.callsPath,
+		CURL_CALLS: fixture.curlCallsPath,
+		GH_TOKEN: 'fixture-app-token',
+		GH_SCENARIO: 'behind',
+		FAKE_PRS_JSON: JSON.stringify([[pullRequest]]),
+		FAKE_UPDATED_PRS_JSON: JSON.stringify([[updatedPullRequest]]),
+		FAKE_BASE_JSON: JSON.stringify({
+			object: { sha: BRANCH_SYNC_BASE_SHA },
+		}),
+		FAKE_MOVED_BASE_JSON: JSON.stringify({
+			object: { sha: 'd'.repeat(40) },
+		}),
+		FAKE_COMPARISON_JSON: JSON.stringify(comparison),
+		FAKE_CURRENT_COMPARISON_JSON: JSON.stringify(currentComparison),
+		FAKE_UPDATED_COMPARISON_JSON: JSON.stringify(updatedComparison),
+		CURL_STATUS: '202',
+		CURL_TRANSPORT_FAIL: 'false',
+		GITHUB_OUTPUT: fixture.outputPath,
+		GITHUB_STEP_SUMMARY: fixture.summaryPath,
+		RUNNER_TEMP: fixture.directory,
+		REPOSITORY: BRANCH_SYNC_REPOSITORY,
+		RELEASE_PLEASE_APP_SLUG: 'ferdihs-release-please',
+		RELEASE_PLEASE_HEAD_REF: BRANCH_SYNC_HEAD_REF,
+		RELEASE_PLEASE_MARKER: RELEASE_PLEASE_MARKER,
+		API_URL: 'https://api.github.com',
+		PR_NUMBER: '234',
+		EXPECTED_HEAD_SHA: BRANCH_SYNC_HEAD_SHA,
+		OBSERVED_BASE_SHA: BRANCH_SYNC_BASE_SHA,
+		...overrides,
+	});
+}
+
 function approvalEnvironment(
 	fixture: ApprovalShellFixture,
 	override: Record<string, string> = {},
@@ -616,6 +833,18 @@ const approvalEvaluationStep = extractRunStep(
 const approvalMutationStep = extractRunStep(
 	approvalWorkflow,
 	'Invalidate, reject, or merge',
+);
+const branchSyncPreflightStep = extractRunStep(
+	branchSyncWorkflow,
+	'Find and validate the release pull request',
+);
+const branchSyncUpdateStep = extractRunStep(
+	branchSyncWorkflow,
+	'Revalidate and request branch update',
+);
+const branchSyncVerifyStep = extractRunStep(
+	branchSyncWorkflow,
+	'Verify branch update completion',
 );
 
 describe('Release Please approval policy', () => {
@@ -1951,5 +2180,670 @@ describe('Release Please workflow contracts', () => {
 			'synchronize',
 			'ready_for_review',
 		]);
+	});
+});
+
+const BRANCH_SYNC_REPOSITORY = 'FerdiHS/devradar';
+const BRANCH_SYNC_HEAD_REF =
+	'release-please--branches--main--components--devradar';
+const BRANCH_SYNC_BASE_SHA = 'a'.repeat(40);
+const BRANCH_SYNC_HEAD_SHA = 'b'.repeat(40);
+const BRANCH_SYNC_UPDATED_SHA = 'c'.repeat(40);
+const BRANCH_SYNC_EXPECTED: BranchSyncExpected = {
+	repository: BRANCH_SYNC_REPOSITORY,
+	baseRef: 'main',
+	headRef: BRANCH_SYNC_HEAD_REF,
+	authorLogin: 'ferdihs-release-please[bot]',
+	marker: RELEASE_PLEASE_MARKER,
+};
+
+function validBranchSyncPullRequest(
+	override: Partial<BranchSyncPullRequest> = {},
+): BranchSyncPullRequest {
+	return {
+		number: 234,
+		state: 'open',
+		draft: false,
+		body: `${RELEASE_PLEASE_MARKER} See release notes.`,
+		base: {
+			ref: 'main',
+			sha: BRANCH_SYNC_BASE_SHA,
+			repo: { full_name: BRANCH_SYNC_REPOSITORY },
+		},
+		head: {
+			ref: BRANCH_SYNC_HEAD_REF,
+			sha: BRANCH_SYNC_HEAD_SHA,
+			repo: { full_name: BRANCH_SYNC_REPOSITORY },
+		},
+		user: { login: 'ferdihs-release-please[bot]' },
+		labels: [],
+		...override,
+	};
+}
+
+function branchComparison(
+	override: Partial<BranchComparison> = {},
+): BranchComparison {
+	return {
+		status: 'diverged',
+		ahead_by: 2,
+		behind_by: 3,
+		base_commit: { sha: BRANCH_SYNC_BASE_SHA },
+		head_commit: { sha: BRANCH_SYNC_HEAD_SHA },
+		...override,
+	};
+}
+
+describe('Release Please branch sync policy', () => {
+	it('selects the unique qualifying open Release Please pull request', () => {
+		const pullRequest = validBranchSyncPullRequest();
+
+		expect(
+			findReleasePleaseCandidate([pullRequest], BRANCH_SYNC_EXPECTED),
+		).toEqual({ status: 'candidate', pullRequest });
+	});
+
+	it('reports no candidate without treating it as an error', () => {
+		expect(findReleasePleaseCandidate([], BRANCH_SYNC_EXPECTED)).toEqual({
+			status: 'missing',
+		});
+	});
+
+	it('fails closed when the paginated pull request response is malformed', () => {
+		expect(
+			findReleasePleaseCandidate([[], null], BRANCH_SYNC_EXPECTED),
+		).toEqual({ status: 'invalid' });
+	});
+
+	it.each([
+		['closed', { state: 'closed' }],
+		[
+			'foreign head repository',
+			{
+				head: {
+					ref: BRANCH_SYNC_HEAD_REF,
+					sha: BRANCH_SYNC_HEAD_SHA,
+					repo: { full_name: 'someone-else/devradar' },
+				},
+			},
+		],
+		[
+			'foreign base repository',
+			{
+				base: {
+					...validBranchSyncPullRequest().base,
+					repo: { full_name: 'someone-else/devradar' },
+				},
+			},
+		],
+		[
+			'wrong base',
+			{ base: { ...validBranchSyncPullRequest().base, ref: 'release' } },
+		],
+		['draft', { draft: true }],
+		['wrong bot author', { user: { login: 'someone[bot]' } }],
+		[
+			'missing marker',
+			{ body: 'A release pull request without its marker.' },
+		],
+	] as const)(
+		'rejects an invalid expected-branch candidate: %s',
+		(_name, override) => {
+			expect(
+				findReleasePleaseCandidate(
+					[validBranchSyncPullRequest(override)],
+					BRANCH_SYNC_EXPECTED,
+				),
+			).toMatchObject({ status: 'invalid' });
+		},
+	);
+
+	it('fails closed when multiple expected-branch candidates exist', () => {
+		const secondCandidate = validBranchSyncPullRequest({ number: 235 });
+
+		expect(
+			findReleasePleaseCandidate(
+				[validBranchSyncPullRequest(), secondCandidate],
+				BRANCH_SYNC_EXPECTED,
+			),
+		).toMatchObject({ status: 'ambiguous' });
+	});
+
+	it('treats a different PR head as current when main is already included', () => {
+		const pullRequest = validBranchSyncPullRequest();
+		const comparison = branchComparison({
+			status: 'ahead',
+			ahead_by: 4,
+			behind_by: 0,
+		});
+
+		expect(
+			decideBranchUpdate(pullRequest, {
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				comparison,
+			}),
+		).toEqual({ status: 'current' });
+	});
+
+	it('updates only when a valid comparison shows main commits missing', () => {
+		expect(
+			decideBranchUpdate(validBranchSyncPullRequest(), {
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				comparison: branchComparison(),
+			}),
+		).toEqual({
+			status: 'update',
+			pullNumber: 234,
+			expectedHeadSha: BRANCH_SYNC_HEAD_SHA,
+			observedBaseSha: BRANCH_SYNC_BASE_SHA,
+		});
+	});
+
+	it('refuses a behind branch with release approval set', () => {
+		const pullRequest = validBranchSyncPullRequest({
+			labels: [{ name: 'release: ready' }],
+		});
+
+		expect(
+			decideBranchUpdate(pullRequest, {
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				comparison: branchComparison(),
+			}),
+		).toEqual({ status: 'refuse-approved' });
+	});
+
+	it.each([
+		['mismatched base', { base_commit: { sha: 'd'.repeat(40) } }],
+		['mismatched head', { head_commit: { sha: 'd'.repeat(40) } }],
+		['invalid count', { behind_by: -1 }],
+		['unknown status', { status: 'unknown' }],
+		['inconsistent status counts', { status: 'ahead', behind_by: 2 }],
+	] as const)(
+		'fails closed on an invalid comparison: %s',
+		(_name, override) => {
+			expect(
+				decideBranchUpdate(validBranchSyncPullRequest(), {
+					observedBaseSha: BRANCH_SYNC_BASE_SHA,
+					comparison: branchComparison(override),
+				}),
+			).toMatchObject({ status: 'invalid' });
+		},
+	);
+
+	it('does not treat an asynchronous request as completion', () => {
+		const pullRequest = validBranchSyncPullRequest();
+
+		expect(
+			verifyBranchUpdate({
+				originalPullRequest: pullRequest,
+				updatedPullRequest: pullRequest,
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				currentBaseSha: BRANCH_SYNC_BASE_SHA,
+				comparison: branchComparison(),
+			}),
+		).toEqual({ status: 'pending' });
+	});
+
+	it('confirms completion only after the same PR head contains the observed base', () => {
+		const originalPullRequest = validBranchSyncPullRequest();
+		const updatedPullRequest = validBranchSyncPullRequest({
+			head: { ...originalPullRequest.head, sha: BRANCH_SYNC_UPDATED_SHA },
+		});
+
+		expect(
+			verifyBranchUpdate({
+				originalPullRequest,
+				updatedPullRequest,
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				currentBaseSha: BRANCH_SYNC_BASE_SHA,
+				comparison: branchComparison({
+					status: 'ahead',
+					ahead_by: 5,
+					behind_by: 0,
+					head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
+				}),
+			}),
+		).toEqual({ status: 'complete' });
+	});
+
+	it('reports base movement and a newly applied release approval', () => {
+		const originalPullRequest = validBranchSyncPullRequest();
+		const updatedPullRequest = validBranchSyncPullRequest({
+			head: { ...originalPullRequest.head, sha: BRANCH_SYNC_UPDATED_SHA },
+		});
+		const completedComparison = branchComparison({
+			status: 'ahead',
+			ahead_by: 5,
+			behind_by: 0,
+			head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
+		});
+
+		expect(
+			verifyBranchUpdate({
+				originalPullRequest,
+				updatedPullRequest,
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				currentBaseSha: 'd'.repeat(40),
+				comparison: completedComparison,
+			}),
+		).toEqual({ status: 'base-moved' });
+		expect(
+			verifyBranchUpdate({
+				originalPullRequest,
+				updatedPullRequest: validBranchSyncPullRequest({
+					head: {
+						...originalPullRequest.head,
+						sha: BRANCH_SYNC_UPDATED_SHA,
+					},
+					labels: [{ name: 'release: ready' }],
+				}),
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				currentBaseSha: BRANCH_SYNC_BASE_SHA,
+				comparison: completedComparison,
+			}),
+		).toEqual({ status: 'approval-present' });
+	});
+
+	it('rejects a changed PR identity during completion verification', () => {
+		const originalPullRequest = validBranchSyncPullRequest();
+		const updatedPullRequest = validBranchSyncPullRequest({
+			number: 235,
+			head: { ...originalPullRequest.head, sha: BRANCH_SYNC_UPDATED_SHA },
+		});
+
+		expect(
+			verifyBranchUpdate({
+				originalPullRequest,
+				updatedPullRequest,
+				observedBaseSha: BRANCH_SYNC_BASE_SHA,
+				currentBaseSha: BRANCH_SYNC_BASE_SHA,
+				comparison: branchComparison({
+					status: 'ahead',
+					ahead_by: 5,
+					behind_by: 0,
+					head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
+				}),
+			}),
+		).toEqual({ status: 'invalid' });
+	});
+});
+
+describe('Release Please branch sync workflow contract', () => {
+	it('runs only by manual dispatch with serialized execution and read-only workflow permissions', () => {
+		expect(branchSyncWorkflowConfig.name).toBe(
+			'Release Please branch sync',
+		);
+		expect(Object.keys(branchSyncWorkflowConfig.on ?? {})).toEqual([
+			'workflow_dispatch',
+		]);
+		expect(branchSyncWorkflowConfig.permissions).toEqual({
+			contents: 'read',
+			'pull-requests': 'read',
+		});
+		expect(branchSyncWorkflowConfig.concurrency).toEqual({
+			group: 'release-please-branch-sync',
+			'cancel-in-progress': false,
+		});
+	});
+
+	it('guards both dispatch actors and checks out only trusted main', () => {
+		const steps = Object.values(
+			branchSyncWorkflowConfig.jobs ?? {},
+		).flatMap((job) => job?.steps ?? []);
+		const guard = steps.find(
+			(step) => step.name === 'Guard dispatch ref and actors',
+		);
+		const checkout = steps.find(
+			(step) => step.name === 'Checkout trusted main',
+		);
+
+		expect(guard?.run).toContain("'refs/heads/main'");
+		expect(guard?.run).toContain('"$ACTOR" != \'FerdiHS\'');
+		expect(guard?.run).toContain('"$TRIGGERING_ACTOR" != \'FerdiHS\'');
+		expect(checkout?.uses).toBe(
+			'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+		);
+		expect(checkout?.with).toEqual({
+			ref: 'refs/heads/main',
+			'persist-credentials': false,
+		});
+		expect(branchSyncWorkflow).not.toContain('pull_request.head.sha');
+	});
+
+	it('creates only the existing scoped App token after a behind candidate is found', () => {
+		const tokenSteps = Object.values(branchSyncWorkflowConfig.jobs ?? {})
+			.flatMap((job) => job?.steps ?? [])
+			.filter((step) =>
+				step.uses?.startsWith('actions/create-github-app-token@'),
+			);
+
+		expect(tokenSteps).toHaveLength(1);
+		expect(tokenSteps[0]?.uses).toBe(
+			'actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1',
+		);
+		expect(tokenSteps[0]?.if).toBe(
+			"${{ steps.preflight.outputs.action == 'update' }}",
+		);
+		expect(tokenSteps[0]?.with).toEqual({
+			'client-id': '${{ vars.RELEASE_PLEASE_APP_CLIENT_ID }}',
+			'private-key': '${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}',
+			'permission-contents': 'write',
+			'permission-pull-requests': 'write',
+		});
+	});
+
+	it('uses expected-head protection and bounded asynchronous verification without release side effects', () => {
+		expect(branchSyncWorkflow).toContain(
+			'/pulls/${PR_NUMBER}/update-branch',
+		);
+		expect(branchSyncWorkflow).toContain('expected_head_sha');
+		expect(branchSyncWorkflow).toContain(
+			'--connect-timeout 10 --max-time 30',
+		);
+		expect(branchSyncWorkflow).toContain('case "$response_status" in');
+		expect(branchSyncWorkflow).toContain('202) ;;');
+		expect(branchSyncWorkflow).toContain('403)');
+		expect(branchSyncWorkflow).toContain('422)');
+		expect(branchSyncWorkflow).toContain('for attempt in {1..10}');
+		expect(branchSyncWorkflow).toContain('sleep 2');
+		expect(branchSyncWorkflow).toContain('update_accepted=true');
+		expect(branchSyncWorkflow).toContain(
+			'The Release Please pull request has release: ready.',
+		);
+		expect(branchSyncWorkflow).not.toMatch(
+			/--force|gh release|\/pulls\/\$\{PR_NUMBER\}\/merge/,
+		);
+	});
+});
+
+describe('Release Please branch sync workflow steps', () => {
+	it.each([
+		['untrusted ref', { DISPATCH_REF: 'refs/heads/feature' }],
+		['untrusted original actor', { ACTOR: 'other' }],
+		['untrusted rerun actor', { TRIGGERING_ACTOR: 'other' }],
+	])('rejects %s before API access', (_name, override) => {
+		const fixture = createBranchSyncShellFixture();
+
+		expect(() =>
+			runBash(
+				extractRunStep(
+					branchSyncWorkflow,
+					'Guard dispatch ref and actors',
+				),
+				repositoryRoot,
+				branchSyncEnvironment(fixture, {
+					DISPATCH_REF: 'refs/heads/main',
+					ACTOR: 'FerdiHS',
+					TRIGGERING_ACTOR: 'FerdiHS',
+					...override,
+				}),
+			),
+		).toThrow();
+		expect(readFileSync(fixture.callsPath, 'utf8')).toBe('');
+	});
+
+	it('treats no candidate and an up-to-date branch as no-ops', () => {
+		const missingFixture = createBranchSyncShellFixture();
+		runBash(
+			branchSyncPreflightStep,
+			repositoryRoot,
+			branchSyncEnvironment(missingFixture, { GH_SCENARIO: 'missing' }),
+		);
+		expect(readWorkflowOutputMap(missingFixture.outputPath)).toMatchObject({
+			action: 'noop',
+		});
+		expect(readFileSync(missingFixture.callsPath, 'utf8')).not.toContain(
+			'/compare/',
+		);
+
+		const currentFixture = createBranchSyncShellFixture();
+		runBash(
+			branchSyncPreflightStep,
+			repositoryRoot,
+			branchSyncEnvironment(currentFixture, { GH_SCENARIO: 'current' }),
+		);
+		expect(readWorkflowOutputMap(currentFixture.outputPath)).toMatchObject({
+			action: 'noop',
+		});
+		expect(readFileSync(currentFixture.callsPath, 'utf8')).toContain(
+			'/compare/',
+		);
+		expect(readFileSync(currentFixture.callsPath, 'utf8')).not.toContain(
+			'update-branch',
+		);
+	});
+
+	it('outputs a validated expected head for one behind candidate', () => {
+		const fixture = createBranchSyncShellFixture();
+		runBash(
+			branchSyncPreflightStep,
+			repositoryRoot,
+			branchSyncEnvironment(fixture),
+		);
+
+		expect(readWorkflowOutputMap(fixture.outputPath)).toMatchObject({
+			action: 'update',
+			pull_number: '234',
+			expected_head_sha: BRANCH_SYNC_HEAD_SHA,
+			observed_base_sha: BRANCH_SYNC_BASE_SHA,
+		});
+		expect(readFileSync(fixture.curlCallsPath, 'utf8')).toBe('');
+	});
+
+	it('stops when the comparison API fails', () => {
+		const fixture = createBranchSyncShellFixture();
+
+		expect(() =>
+			runBash(
+				branchSyncPreflightStep,
+				repositoryRoot,
+				branchSyncEnvironment(fixture, { GH_SCENARIO: 'api-failure' }),
+			),
+		).toThrow();
+		expect(readFileSync(fixture.curlCallsPath, 'utf8')).toBe('');
+	});
+
+	it('revalidates before one expected-head update request', () => {
+		const fixture = createBranchSyncShellFixture();
+		const originalPullRequestPath = join(
+			fixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			originalPullRequestPath,
+			JSON.stringify(validBranchSyncPullRequest()),
+		);
+		runBash(
+			branchSyncUpdateStep,
+			repositoryRoot,
+			branchSyncEnvironment(fixture, {
+				ORIGINAL_PR_PATH: originalPullRequestPath,
+			}),
+		);
+
+		expect(readWorkflowOutputMap(fixture.outputPath)).toMatchObject({
+			update_accepted: 'true',
+		});
+		expect(readFileSync(fixture.curlCallsPath, 'utf8')).toContain(
+			`expected_head_sha":"${BRANCH_SYNC_HEAD_SHA}"`,
+		);
+	});
+
+	it.each([
+		['permission denied', '403'],
+		['stale head or conflict', '422'],
+		['unexpected API error', '500'],
+	])('reports a rejected update as %s without retrying', (_name, status) => {
+		const fixture = createBranchSyncShellFixture();
+		const originalPullRequestPath = join(
+			fixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			originalPullRequestPath,
+			JSON.stringify(validBranchSyncPullRequest()),
+		);
+
+		expect(() =>
+			runBash(
+				branchSyncUpdateStep,
+				repositoryRoot,
+				branchSyncEnvironment(fixture, {
+					CURL_STATUS: status,
+					ORIGINAL_PR_PATH: originalPullRequestPath,
+				}),
+			),
+		).toThrow();
+		expect(
+			readFileSync(fixture.curlCallsPath, 'utf8').trim().split('\n'),
+		).toHaveLength(1);
+	});
+
+	it('stops when the update transport fails without a response', () => {
+		const fixture = createBranchSyncShellFixture();
+		const originalPullRequestPath = join(
+			fixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			originalPullRequestPath,
+			JSON.stringify(validBranchSyncPullRequest()),
+		);
+
+		expect(() =>
+			runBash(
+				branchSyncUpdateStep,
+				repositoryRoot,
+				branchSyncEnvironment(fixture, {
+					CURL_TRANSPORT_FAIL: 'true',
+					ORIGINAL_PR_PATH: originalPullRequestPath,
+				}),
+			),
+		).toThrow();
+		expect(
+			readFileSync(fixture.curlCallsPath, 'utf8').trim().split('\n'),
+		).toHaveLength(1);
+	});
+
+	it('refuses a changed head before calling the update API', () => {
+		const fixture = createBranchSyncShellFixture();
+		const originalPullRequestPath = join(
+			fixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			originalPullRequestPath,
+			JSON.stringify(validBranchSyncPullRequest()),
+		);
+
+		expect(() =>
+			runBash(
+				branchSyncUpdateStep,
+				repositoryRoot,
+				branchSyncEnvironment(fixture, {
+					GH_SCENARIO: 'changed-head',
+					ORIGINAL_PR_PATH: originalPullRequestPath,
+				}),
+			),
+		).toThrow();
+		expect(readFileSync(fixture.curlCallsPath, 'utf8')).toBe('');
+	});
+
+	it('waits for asynchronous completion and reports a moved base or new approval', () => {
+		const originalPullRequest = validBranchSyncPullRequest();
+
+		const completeFixture = createBranchSyncShellFixture();
+		const completeOriginalPath = join(
+			completeFixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			completeOriginalPath,
+			JSON.stringify(originalPullRequest),
+		);
+		runBash(
+			branchSyncVerifyStep,
+			repositoryRoot,
+			branchSyncEnvironment(completeFixture, {
+				GH_SCENARIO: 'poll-complete',
+				ORIGINAL_PR_PATH: completeOriginalPath,
+			}),
+		);
+		expect(readFileSync(completeFixture.summaryPath, 'utf8')).toContain(
+			'completed and includes the observed main revision',
+		);
+
+		const movedBaseFixture = createBranchSyncShellFixture();
+		const movedBaseOriginalPath = join(
+			movedBaseFixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			movedBaseOriginalPath,
+			JSON.stringify(originalPullRequest),
+		);
+		expect(() =>
+			runBash(
+				branchSyncVerifyStep,
+				repositoryRoot,
+				branchSyncEnvironment(movedBaseFixture, {
+					GH_SCENARIO: 'poll-base-moved',
+					ORIGINAL_PR_PATH: movedBaseOriginalPath,
+				}),
+			),
+		).toThrow();
+
+		const approvalFixture = createBranchSyncShellFixture();
+		const approvalOriginalPath = join(
+			approvalFixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			approvalOriginalPath,
+			JSON.stringify(originalPullRequest),
+		);
+		const approvedUpdatedPullRequest = validBranchSyncPullRequest({
+			head: { ...originalPullRequest.head, sha: BRANCH_SYNC_UPDATED_SHA },
+			labels: [{ name: 'release: ready' }],
+		});
+		expect(() =>
+			runBash(
+				branchSyncVerifyStep,
+				repositoryRoot,
+				branchSyncEnvironment(approvalFixture, {
+					GH_SCENARIO: 'approval-present',
+					FAKE_UPDATED_PRS_JSON: JSON.stringify([
+						[approvedUpdatedPullRequest],
+					]),
+					ORIGINAL_PR_PATH: approvalOriginalPath,
+				}),
+			),
+		).toThrow();
+	});
+
+	it('times out if GitHub accepts the request but the head never changes', () => {
+		const fixture = createBranchSyncShellFixture();
+		const originalPullRequestPath = join(
+			fixture.directory,
+			'original-pull-request.json',
+		);
+		writeFileSync(
+			originalPullRequestPath,
+			JSON.stringify(validBranchSyncPullRequest()),
+		);
+
+		expect(() =>
+			runBash(
+				branchSyncVerifyStep,
+				repositoryRoot,
+				branchSyncEnvironment(fixture, {
+					GH_SCENARIO: 'timeout',
+					ORIGINAL_PR_PATH: originalPullRequestPath,
+				}),
+			),
+		).toThrow();
+		expect(
+			readFileSync(fixture.callsPath, 'utf8').match(/pulls\?state=open/g),
+		).toHaveLength(10);
 	});
 });
