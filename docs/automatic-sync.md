@@ -56,6 +56,21 @@ periodic sync does not create another startup run. Followed-person, activity
 selection, and provider-policy edits do not reset the timer; a later run uses
 the current saved values.
 
+The 30-minute minimum and one-hour default are cadence choices, not a quota
+safety guarantee. One person can require up to three Events page requests per
+Sync All, plus conditional Pull Request detail requests when supported events
+omit a required title; an eligible transient failure can add one retry for the
+logical Events operation. Requests remain sequential. For `N` followed people,
+the Events-page baseline is therefore up to `3 × N` requests per automatic
+run, before conditional detail requests and retries. For example, ten people
+can require up to 30 Events page requests on a 30-minute cadence, or 30 per
+hour at the one-hour default, before that additional work. Startup and manual
+Sync One or Sync All add requests independently. Unauthenticated GitHub quota
+is shared by the originating IP and other clients, so neither interval
+guarantees avoiding a rate limit. Users following many people or sharing a
+busy IP may need a longer interval; provider polling and rate-limit boundaries
+still take precedence, and skipped ticks do not retry early.
+
 After an ordinary periodic success or failure, keep the interval cadence from
 the time it became active; do not schedule a retry from the result. A manual
 Sync One or Sync All does not reset the due time. If a periodic tick occurs
@@ -72,14 +87,25 @@ of missed ticks or immediately catch up one missed run. Clock changes affect
 displayed timestamps only.
 
 Unload or loss of readiness stops future timer callbacks and prevents new
-provider requests. If a provider request is already in flight, let that
-request return, then check lifecycle readiness before requesting another page
-or detail, mutating a note, or starting another person. If readiness was lost,
-fail the current person without note mutation or successful-state advancement.
-If a synchronous note/state commit stage already began while ready, let that
-stage finish through the existing application mutation boundary. Disabling an
-option prevents later triggers; it does not roll back a completed person or
-interrupt a note/state stage.
+provider requests. Check the lifecycle token before every request and retry,
+before starting note mutation after preflight, and before starting another
+person. A provider request already in flight cannot be assumed cancellable;
+when it returns, do not start another page, detail request, or retry after
+readiness is lost. Preserve any returned provider-policy observation through
+the existing guarded settings path when settings are still ready.
+
+Note processing and settings persistence are asynchronous. If unload begins
+between note preflight and `Vault.process()`, do not start the mutation or
+advance successful state. Once `Vault.process()` has started, await its result;
+if it changed the note and settings remain ready, attempt the paired sync-state
+save through the existing mutation boundary before releasing ownership. If
+that save fails or settings are no longer ready, keep the note change and rely
+on the existing canonical reconciliation recovery contract; do not claim
+successful state advancement. If unload begins after that settings save starts,
+await its result as part of the in-flight person stage. At every await
+boundary, recheck lifecycle readiness before any new provider request or next
+person. Disabling an option prevents later triggers; it does not cancel or
+roll back a stage that already began.
 
 ## Trigger coordination
 
@@ -88,12 +114,32 @@ It must not add another GitHub retrieval, note-writing, reconciliation, or
 state-persistence path. Startup and periodic triggers use the same application
 mutation boundary as manual sync and settings saves.
 
-An automatic trigger that arrives while any sync or serialized settings
-mutation owns the boundary is skipped. It is never queued, replayed, or used to
-cancel the active operation. A manual command during an active sync keeps its
-existing busy response. A trigger with no followed people is an empty skip.
-Empty and busy skips update the latest automatic result with zero person
-counts, but they do not display a notice.
+Assign every startup or periodic trigger a monotonically increasing sequence
+within the plugin lifecycle, seeded from the persisted latest-status sequence
+or zero when no status exists. An automatic trigger that arrives while any sync
+or serialized settings mutation owns the boundary is skipped. It is never
+queued, replayed, or used to cancel the active operation. A manual command
+during an active sync keeps its existing busy response. A trigger with no
+followed people is an empty skip. Empty and busy skips update the latest
+automatic result with zero person counts, but they do not display a notice.
+
+A busy trigger cannot write settings while another operation owns the shared
+mutation boundary. It updates the in-memory settings view immediately and
+replaces a single bounded pending busy-status record; it does not queue a sync.
+After the current owner releases the boundary, persist only the newest pending
+busy status through that same boundary. The status-only write rereads and
+validates current settings before saving. Persisted status carries the trigger
+sequence; a run result or pending busy status with an older sequence cannot
+replace a newer persisted result. If a later trigger supersedes a pending busy
+status before its write, discard the stale pending status. On unload or
+settings recovery, do not bypass the guard or write invalid settings; the
+in-memory status lasts only for the current ready lifecycle and persisted
+status remains the last safely saved result.
+
+The automatic run saves its result and notice-suppression bits together while
+it owns the boundary. Before that save, it checks that no later trigger
+sequence has been observed. This prevents an older run from replacing a newer
+busy status or its resolution state.
 
 A run acquires current settings only through the established boundary and
 honors all existing per-person `pollNotBefore`, global rate-limit, retry,
@@ -115,21 +161,49 @@ during retrieval, do not begin another provider request for that person.
 
 Use the existing Sync All person outcomes: `updated`, `unchanged`, `failed`,
 and `skipped`. The coordinator also records whether a trigger was `busy` or
-`empty` before a person was selected. A run-level automatic result is:
+`empty` before a person was selected. For a completed Sync All result, count
+the person outcomes and keep the stop kind, unattempted count, and next
+permitted time, when present. `skippedCount` includes person outcomes skipped
+by provider policy and people skipped after a provider-wide stop;
+`unattemptedCount` is separate and comes from a settings-recovery or run
+failure stop.
 
-| Run result  | Meaning                                                                                                | Latest status                                                      |
-| ----------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
-| `updated`   | At least one person updated; no person failed.                                                         | Record updated and other completed/skipped counts.                 |
-| `partial`   | At least one person updated or unchanged and another person failed.                                    | Record counts and the actionable failure category.                 |
-| `unchanged` | At least one person completed, no note changed, and none failed.                                       | Record unchanged and skipped counts.                               |
-| `failed`    | No person completed and at least one attempted person failed, or the run stopped in settings recovery. | Record failure category and any completed counts.                  |
-| `skipped`   | No person request started because an existing provider policy prevented it.                            | Record the policy category and next permitted time when available. |
-| `busy`      | Another sync or settings mutation owned the boundary.                                                  | Record that the trigger was skipped as busy.                       |
-| `empty`     | No followed people were configured.                                                                    | Record that there was nobody to sync.                              |
+Choose the run-level result in this order:
+
+1. A lock conflict is `busy`; an empty followed-person list is `empty`.
+2. If at least one person is `updated` or `unchanged` and at least one person
+   failed or remained unattempted, the result is `partial`.
+3. Otherwise, any attempted person failure or a settings-recovery/run-failure
+   stop is `failed`.
+4. Otherwise, any `updated` outcome makes the result `updated`.
+5. Otherwise, any `unchanged` outcome makes the result `unchanged`.
+6. If no person succeeded or failed and provider policy prevented all requests,
+   the result is `skipped`.
+
+This precedence makes the classes exclusive. For example, if one person
+updates and a later person's settings save fails, report `partial`, preserve
+the failed outcome and settings-recovery stop, and record the remaining people
+as unattempted. If no person succeeded before that stop, report `failed`.
+Preserve the exact `SyncAllStop.kind` and failure reason in the status so a
+provider stop, settings recovery, and internal/configuration failure remain
+distinguishable.
+
+A run-level automatic result is:
+
+| Run result  | Meaning                                                                                     | Latest status                                                        |
+| ----------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `updated`   | At least one person updated; no person failed.                                              | Record updated and other completed/skipped counts.                   |
+| `partial`   | At least one person updated or unchanged and another person failed or remained unattempted. | Record counts, stop details, and actionable condition categories.    |
+| `unchanged` | At least one person completed, no note changed, and none failed.                            | Record unchanged and skipped counts.                                 |
+| `failed`    | No person succeeded before an attempted failure or settings-recovery/run-failure stop.      | Record counts, stop details, and actionable condition categories.    |
+| `skipped`   | No person succeeded or failed because provider policy prevented all requests.               | Record counts, stop details, and next permitted time when available. |
+| `busy`      | Another sync or settings mutation owned the boundary.                                       | Record that the trigger was skipped as busy.                         |
+| `empty`     | No followed people were configured.                                                         | Record that there was nobody to sync.                                |
 
 The latest automatic status is one bounded record, not a history. It includes
 the last observed trigger time, trigger (`startup` or `periodic`), run
-result, aggregate counts, and a stable actionable condition category when
+result, aggregate counts, stop details, and stable actionable condition
+categories when
 present. Empty, busy, and policy skips replace it without generating a notice.
 Manual runs do not replace it. Show it in DevRadar settings even when automatic
 notices are disabled.
@@ -161,17 +235,33 @@ An attempted run that encounters a rate limit or provider incompatibility is
 actionable and may be reported under the warning preferences. A settings
 recovery stop is also actionable.
 
-For every enabled preference, suppress a notice when it would repeat an
-actionable condition category that is already unresolved. `all-results` still
-reports other completed results from that run in its single aggregate notice.
-A category becomes resolved when a later attempted automatic or manual run
-completes with no condition in that category. A settings recovery category resolves only
-after settings validate and persist successfully. A provider rate-limit
-category resolves after a later attempted run passes the known rate-limit
-boundary. A person-failure category resolves after a later run has no person
-failure. A provider-incompatibility category resolves after a later provider
-run completes without that incompatibility. Persist only the four category
-bits; never persist notice text.
+Evaluate suppression from the condition categories reported at the start of a
+run and the evidence produced by that run. A category absent from
+`reportedUnresolvedConditions` is new. Include only new actionable categories
+and result classes allowed by the preference in the one aggregate notice.
+After a notice is shown, add its condition categories to the reported set in
+the same guarded settings save as the latest status. A condition already in
+the reported set does not become reportable again until resolved.
+
+| Condition                  | Evidence that resolves it                                                                                        | What does not resolve it                                   |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `person-failure`           | A later manual or automatic Sync All completes for all currently followed people with no person failures.        | A successful Sync One or a partial Sync All.               |
+| `provider-rate-limit`      | After the saved boundary has passed, a later attempted provider request completes without a rate-limit response. | A timer tick or run skipped by the active boundary.        |
+| `provider-incompatibility` | A later attempted provider run completes without the incompatibility.                                            | A run skipped before any provider request.                 |
+| `settings-recovery`        | Settings validate and persist successfully, returning the application to ready state.                            | A run or trigger that cannot safely read or save settings. |
+
+For example, if a run finds new activity while `person-failure` is already
+reported, the default preference does not notify again for that failure;
+`updates-and-warnings` and `all-results` may send one update notice that omits
+the repeated failure warning. If a run finds one repeated warning and one new
+warning, send one notice for the new warning only. A successful manual Sync One
+for person B cannot clear the aggregate `person-failure` condition while
+another followed person may still be failing. A policy-only skip is not
+recovery evidence and produces no notice by itself.
+
+Persist only the four category bits; never persist notice text. If the chosen
+preference produces no notice, keep existing unresolved reported categories
+until the resolution rules above are met.
 
 Changing the notice preference clears suppression bits so the new preference
 can take effect on the next run. A disabled preference still updates status
@@ -195,6 +285,7 @@ type AutomaticSyncSettingsV1 = {
 		| 'all-results';
 	lastAutomaticSync?: {
 		observedAt: string;
+		triggerSequence: number;
 		trigger: 'startup' | 'periodic';
 		result:
 			| 'updated'
@@ -208,6 +299,21 @@ type AutomaticSyncSettingsV1 = {
 		unchangedCount: number;
 		failedCount: number;
 		skippedCount: number;
+		unattemptedCount: number;
+		stop?: {
+			kind:
+				| 'provider-policy'
+				| 'provider-rate-limit'
+				| 'provider-incompatibility'
+				| 'settings-recovery'
+				| 'run-failure';
+			reason?:
+				| 'unsupported-platform'
+				| 'settings-not-ready'
+				| 'configuration'
+				| 'internal';
+			nextPermittedAt?: string;
+		};
 		conditions: Array<
 			| 'person-failure'
 			| 'provider-rate-limit'
@@ -228,8 +334,8 @@ type AutomaticSyncSettingsV1 = {
 `60`. Disabling preserves the selected interval. `syncOnStartup` defaults to
 `false`, `noticePreference` defaults to
 `failures-and-warnings`, `lastAutomaticSync` is absent, and
-`reportedUnresolvedConditions` is empty. Counts are non-negative safe integers,
-timestamps use the canonical UTC millisecond form, and condition arrays are
+`reportedUnresolvedConditions` is empty. Counts and trigger sequences are
+non-negative safe integers, timestamps use the canonical UTC millisecond form, and condition arrays are
 unique and limited to the four listed values. When settings are in recovery,
 the status cannot be written safely; the settings recovery UI remains the
 current source of that error, and the persisted last automatic result remains

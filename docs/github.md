@@ -12,8 +12,11 @@ remains authoritative for every provider request and policy boundary.
 
 The unauthenticated MVP reads public data only through documented GitHub REST
 APIs using Obsidian's `requestUrl()` API. It does not use authentication,
-GraphQL, Octokit, scraping, undocumented endpoints, webhooks, or background
-collection.
+GraphQL, Octokit, scraping, undocumented endpoints, or webhooks. The approved
+opt-in startup and periodic automation in
+[`automatic-sync.md`](automatic-sync.md) may make these documented requests
+while Obsidian Desktop is running; DevRadar does not collect data externally
+or run hidden background work.
 
 Use these endpoints:
 

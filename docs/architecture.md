@@ -310,9 +310,12 @@ documents the exercised Desktop paths and their limits. The unauthenticated MVP 
 `requestUrl()` with documented GitHub REST APIs. Runtime code must remain browser-compatible:
 it excludes Node.js filesystem APIs, Electron-only APIs, shell execution, and
 desktop-only dependencies, authentication, private-data access, GraphQL,
-scraping, webhooks, and hidden background collection. Network processing stays
-sequential in this MVP, and cross-device or distributed locking is out of
-scope; the synchronization guard is process-local only.
+scraping, webhooks, external collection, and hidden background work. The
+approved opt-in startup and periodic synchronization may run while Obsidian
+Desktop is running, as defined by the automated synchronization contract.
+Network processing stays sequential in this MVP, and cross-device or
+distributed locking is out of scope; the synchronization guard is process-local
+only.
 
 The `v0.2.0` release requires Obsidian `1.4.4` or later, reflecting the
 compatibility floor established for the production person-note association
