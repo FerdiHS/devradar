@@ -56,16 +56,24 @@ jobs:
                       exit 1
                   fi
 
-                  pulls="$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100")"
-                  candidate_input="$(jq -cn \
+                  pulls_path="$(mktemp "${RUNNER_TEMP}/release-please-pulls.XXXXXX")"
+                  candidate_input_path="$(mktemp "${RUNNER_TEMP}/release-please-candidate-input.XXXXXX")"
+                  candidate_path="$(mktemp "${RUNNER_TEMP}/release-please-candidate.XXXXXX")"
+                  comparison_path="$(mktemp "${RUNNER_TEMP}/release-please-comparison.XXXXXX")"
+                  decision_input_path="$(mktemp "${RUNNER_TEMP}/release-please-decision-input.XXXXXX")"
+                  decision_path="$(mktemp "${RUNNER_TEMP}/release-please-decision.XXXXXX")"
+                  trap 'rm -f "$pulls_path" "$candidate_input_path" "$candidate_path" "$comparison_path" "$decision_input_path" "$decision_path"' EXIT
+
+                  gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100" > "$pulls_path"
+                  jq -cn \
                       --arg repository "$REPOSITORY" \
                       --arg headRef "$RELEASE_PLEASE_HEAD_REF" \
                       --arg authorLogin "${RELEASE_PLEASE_APP_SLUG}[bot]" \
                       --arg marker "$RELEASE_PLEASE_MARKER" \
-                      --argjson pulls "$pulls" \
-                      '{ pulls: $pulls, expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }')"
-                  candidate="$(node .github/scripts/release-please-branch-sync.mjs candidate <<<"$candidate_input")"
-                  candidate_status="$(jq -r '.status' <<<"$candidate")"
+                      --slurpfile pages "$pulls_path" \
+                      '{ pulls: $pages[0], expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }' > "$candidate_input_path"
+                  node .github/scripts/release-please-branch-sync.mjs candidate < "$candidate_input_path" > "$candidate_path"
+                  candidate_status="$(jq -r '.status' "$candidate_path")"
 
                   if [ "$candidate_status" = 'missing' ]; then
                       echo 'No open Release Please pull request needs synchronization.' >> "$GITHUB_STEP_SUMMARY"
@@ -77,19 +85,20 @@ jobs:
                       exit 1
                   fi
 
-                  pull_request="$(jq -c '.pullRequest' <<<"$candidate")"
                   main_ref="$(gh api "repos/${REPOSITORY}/git/ref/heads/main")"
                   base_sha="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$main_ref")"
-                  head_sha="$(jq -er '.head.sha' <<<"$pull_request")"
-                  comparison="$(gh api "repos/${REPOSITORY}/compare/${base_sha}...${head_sha}")"
-                  decision_input="$(jq -cn \
+                  original_pull_request_path="${RUNNER_TEMP}/release-please-original-pull-request.json"
+                  jq -c '.pullRequest' "$candidate_path" > "$original_pull_request_path"
+                  head_sha="$(jq -er '.head.sha' "$original_pull_request_path")"
+                  gh api "repos/${REPOSITORY}/compare/${base_sha}...${head_sha}" > "$comparison_path"
+                  jq -cn \
                       --arg observedBaseSha "$base_sha" \
-                      --argjson pullRequest "$pull_request" \
-                      --argjson comparison "$comparison" \
-                      '{ pullRequest: $pullRequest, observedBaseSha: $observedBaseSha, comparison: $comparison }')"
-                  decision="$(node .github/scripts/release-please-branch-sync.mjs decide <<<"$decision_input")"
+                      --slurpfile pullRequests "$original_pull_request_path" \
+                      --slurpfile comparisons "$comparison_path" \
+                      '{ pullRequest: $pullRequests[0], observedBaseSha: $observedBaseSha, comparison: $comparisons[0] }' > "$decision_input_path"
+                  node .github/scripts/release-please-branch-sync.mjs decide < "$decision_input_path" > "$decision_path"
 
-                  case "$(jq -r '.status' <<<"$decision")" in
+                  case "$(jq -r '.status' "$decision_path")" in
                       current)
                           echo 'The Release Please pull request already includes current main; no update was needed.' >> "$GITHUB_STEP_SUMMARY"
                           printf 'action=noop\n' >> "$GITHUB_OUTPUT"
@@ -100,12 +109,10 @@ jobs:
                           exit 1
                           ;;
                       update)
-                          original_pull_request_path="${RUNNER_TEMP}/release-please-original-pull-request.json"
-                          printf '%s\n' "$pull_request" > "$original_pull_request_path"
                           printf 'action=update\n' >> "$GITHUB_OUTPUT"
-                          printf 'pull_number=%s\n' "$(jq -r '.pullNumber' <<<"$decision")" >> "$GITHUB_OUTPUT"
-                          printf 'expected_head_sha=%s\n' "$(jq -r '.expectedHeadSha' <<<"$decision")" >> "$GITHUB_OUTPUT"
-                          printf 'observed_base_sha=%s\n' "$(jq -r '.observedBaseSha' <<<"$decision")" >> "$GITHUB_OUTPUT"
+                          printf 'pull_number=%s\n' "$(jq -r '.pullNumber' "$decision_path")" >> "$GITHUB_OUTPUT"
+                          printf 'expected_head_sha=%s\n' "$(jq -r '.expectedHeadSha' "$decision_path")" >> "$GITHUB_OUTPUT"
+                          printf 'observed_base_sha=%s\n' "$(jq -r '.observedBaseSha' "$decision_path")" >> "$GITHUB_OUTPUT"
                           printf 'original_pull_request_path=%s\n' "$original_pull_request_path" >> "$GITHUB_OUTPUT"
                           ;;
                       *)
@@ -141,24 +148,34 @@ jobs:
               run: |
                   set -euo pipefail
 
-                  pulls="$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100")"
-                  candidate_input="$(jq -cn \
+                  pulls_path="$(mktemp "${RUNNER_TEMP}/release-please-pulls.XXXXXX")"
+                  candidate_input_path="$(mktemp "${RUNNER_TEMP}/release-please-candidate-input.XXXXXX")"
+                  candidate_path="$(mktemp "${RUNNER_TEMP}/release-please-candidate.XXXXXX")"
+                  comparison_path="$(mktemp "${RUNNER_TEMP}/release-please-comparison.XXXXXX")"
+                  decision_input_path="$(mktemp "${RUNNER_TEMP}/release-please-decision-input.XXXXXX")"
+                  decision_path="$(mktemp "${RUNNER_TEMP}/release-please-decision.XXXXXX")"
+                  response_path=""
+                  pull_request_path=""
+                  trap 'rm -f "$pulls_path" "$candidate_input_path" "$candidate_path" "$comparison_path" "$decision_input_path" "$decision_path"; [ -z "$pull_request_path" ] || rm -f "$pull_request_path"; [ -z "$response_path" ] || rm -f "$response_path"' EXIT
+
+                  gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100" > "$pulls_path"
+                  jq -cn \
                       --arg repository "$REPOSITORY" \
                       --arg headRef "$RELEASE_PLEASE_HEAD_REF" \
                       --arg authorLogin "${RELEASE_PLEASE_APP_SLUG}[bot]" \
                       --arg marker "$RELEASE_PLEASE_MARKER" \
-                      --argjson pulls "$pulls" \
-                      '{ pulls: $pulls, expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }')"
-                  candidate="$(node .github/scripts/release-please-branch-sync.mjs candidate <<<"$candidate_input")"
-                  if [ "$(jq -r '.status' <<<"$candidate")" != 'candidate' ]; then
+                      --slurpfile pages "$pulls_path" \
+                      '{ pulls: $pages[0], expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }' > "$candidate_input_path"
+                  node .github/scripts/release-please-branch-sync.mjs candidate < "$candidate_input_path" > "$candidate_path"
+                  if [ "$(jq -r '.status' "$candidate_path")" != 'candidate' ]; then
                       echo 'The Release Please pull request changed or is no longer unique; refusing to update.'
                       exit 1
                   fi
 
-                  pull_request="$(jq -c '.pullRequest' <<<"$candidate")"
-                  original_pull_request="$(cat "$ORIGINAL_PR_PATH")"
-                  if [ "$(jq -r '.number' <<<"$pull_request")" != "$PR_NUMBER" ] || \
-                      [ "$(jq -r '.head.sha' <<<"$pull_request")" != "$EXPECTED_HEAD_SHA" ]; then
+                  pull_request_path="$(mktemp "${RUNNER_TEMP}/release-please-current-pull-request.XXXXXX")"
+                  jq -c '.pullRequest' "$candidate_path" > "$pull_request_path"
+                  if [ "$(jq -r '.number' "$pull_request_path")" != "$PR_NUMBER" ] || \
+                      [ "$(jq -r '.head.sha' "$pull_request_path")" != "$EXPECTED_HEAD_SHA" ]; then
                       echo 'The Release Please pull request head changed after preflight; dispatch again.'
                       exit 1
                   fi
@@ -170,14 +187,14 @@ jobs:
                       exit 1
                   fi
 
-                  comparison="$(gh api "repos/${REPOSITORY}/compare/${OBSERVED_BASE_SHA}...${EXPECTED_HEAD_SHA}")"
-                  decision_input="$(jq -cn \
+                  gh api "repos/${REPOSITORY}/compare/${OBSERVED_BASE_SHA}...${EXPECTED_HEAD_SHA}" > "$comparison_path"
+                  jq -cn \
                       --arg observedBaseSha "$OBSERVED_BASE_SHA" \
-                      --argjson pullRequest "$pull_request" \
-                      --argjson comparison "$comparison" \
-                      '{ pullRequest: $pullRequest, observedBaseSha: $observedBaseSha, comparison: $comparison }')"
-                  decision="$(node .github/scripts/release-please-branch-sync.mjs decide <<<"$decision_input")"
-                  decision_status="$(jq -r '.status' <<<"$decision")"
+                      --slurpfile pullRequests "$pull_request_path" \
+                      --slurpfile comparisons "$comparison_path" \
+                      '{ pullRequest: $pullRequests[0], observedBaseSha: $observedBaseSha, comparison: $comparisons[0] }' > "$decision_input_path"
+                  node .github/scripts/release-please-branch-sync.mjs decide < "$decision_input_path" > "$decision_path"
+                  decision_status="$(jq -r '.status' "$decision_path")"
                   if [ "$decision_status" = 'current' ]; then
                       echo 'The pull request became current during preflight; no update was needed.' >> "$GITHUB_STEP_SUMMARY"
                       printf 'update_accepted=false\n' >> "$GITHUB_OUTPUT"
@@ -193,7 +210,6 @@ jobs:
                   fi
 
                   response_path="$(mktemp "${RUNNER_TEMP}/release-please-update-response.XXXXXX")"
-                  trap 'rm -f "$response_path"' EXIT
                   if ! response_status="$(curl --silent --show-error --connect-timeout 10 --max-time 30 --output "$response_path" --write-out '%{http_code}' \
                       --request PUT \
                       --header "Accept: application/vnd.github+json" \
@@ -236,41 +252,48 @@ jobs:
               run: |
                   set -euo pipefail
 
-                  original_pull_request="$(cat "$ORIGINAL_PR_PATH")"
+                  pulls_path="$(mktemp "${RUNNER_TEMP}/release-please-pulls.XXXXXX")"
+                  candidate_input_path="$(mktemp "${RUNNER_TEMP}/release-please-candidate-input.XXXXXX")"
+                  candidate_path="$(mktemp "${RUNNER_TEMP}/release-please-candidate.XXXXXX")"
+                  updated_pull_request_path="$(mktemp "${RUNNER_TEMP}/release-please-updated-pull-request.XXXXXX")"
+                  comparison_path="$(mktemp "${RUNNER_TEMP}/release-please-comparison.XXXXXX")"
+                  verify_input_path="$(mktemp "${RUNNER_TEMP}/release-please-verify-input.XXXXXX")"
+                  verification_path="$(mktemp "${RUNNER_TEMP}/release-please-verification.XXXXXX")"
+                  trap 'rm -f "$pulls_path" "$candidate_input_path" "$candidate_path" "$updated_pull_request_path" "$comparison_path" "$verify_input_path" "$verification_path"' EXIT
                   for attempt in {1..10}; do
                       sleep 2
-                      pulls="$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100")"
-                      candidate_input="$(jq -cn \
+                      gh api --paginate --slurp "repos/${REPOSITORY}/pulls?state=open&per_page=100" > "$pulls_path"
+                      jq -cn \
                           --arg repository "$REPOSITORY" \
                           --arg headRef "$RELEASE_PLEASE_HEAD_REF" \
                           --arg authorLogin "${RELEASE_PLEASE_APP_SLUG}[bot]" \
                           --arg marker "$RELEASE_PLEASE_MARKER" \
-                          --argjson pulls "$pulls" \
-                          '{ pulls: $pulls, expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }')"
-                      candidate="$(node .github/scripts/release-please-branch-sync.mjs candidate <<<"$candidate_input")"
-                      if [ "$(jq -r '.status' <<<"$candidate")" != 'candidate' ]; then
+                          --slurpfile pages "$pulls_path" \
+                          '{ pulls: $pages[0], expected: { repository: $repository, baseRef: "main", headRef: $headRef, authorLogin: $authorLogin, marker: $marker } }' > "$candidate_input_path"
+                      node .github/scripts/release-please-branch-sync.mjs candidate < "$candidate_input_path" > "$candidate_path"
+                      if [ "$(jq -r '.status' "$candidate_path")" != 'candidate' ]; then
                           echo 'The original Release Please pull request is no longer the unique qualifying candidate.'
                           exit 1
                       fi
 
-                      updated_pull_request="$(jq -c '.pullRequest' <<<"$candidate")"
+                      jq -c '.pullRequest' "$candidate_path" > "$updated_pull_request_path"
                       main_ref="$(gh api "repos/${REPOSITORY}/git/ref/heads/main")"
                       current_base_sha="$(jq -er '.object.sha | select(type == "string" and test("^[0-9a-fA-F]{40}$"))' <<<"$main_ref")"
-                      updated_head_sha="$(jq -er '.head.sha' <<<"$updated_pull_request")"
-                      comparison='{}'
-                      if [ "$updated_head_sha" != "$(jq -r '.head.sha' <<<"$original_pull_request")" ]; then
-                          comparison="$(gh api "repos/${REPOSITORY}/compare/${OBSERVED_BASE_SHA}...${updated_head_sha}")"
+                      updated_head_sha="$(jq -er '.head.sha' "$updated_pull_request_path")"
+                      printf '{}\n' > "$comparison_path"
+                      if [ "$updated_head_sha" != "$(jq -r '.head.sha' "$ORIGINAL_PR_PATH")" ]; then
+                          gh api "repos/${REPOSITORY}/compare/${OBSERVED_BASE_SHA}...${updated_head_sha}" > "$comparison_path"
                       fi
-                      verify_input="$(jq -cn \
+                      jq -cn \
                           --arg observedBaseSha "$OBSERVED_BASE_SHA" \
                           --arg currentBaseSha "$current_base_sha" \
-                          --argjson originalPullRequest "$original_pull_request" \
-                          --argjson updatedPullRequest "$updated_pull_request" \
-                          --argjson comparison "$comparison" \
-                          '{ observedBaseSha: $observedBaseSha, currentBaseSha: $currentBaseSha, originalPullRequest: $originalPullRequest, updatedPullRequest: $updatedPullRequest, comparison: $comparison }')"
-                      verification="$(node .github/scripts/release-please-branch-sync.mjs verify <<<"$verify_input")"
+                          --slurpfile originalPullRequests "$ORIGINAL_PR_PATH" \
+                          --slurpfile updatedPullRequests "$updated_pull_request_path" \
+                          --slurpfile comparisons "$comparison_path" \
+                          '{ observedBaseSha: $observedBaseSha, currentBaseSha: $currentBaseSha, originalPullRequest: $originalPullRequests[0], updatedPullRequest: $updatedPullRequests[0], comparison: $comparisons[0] }' > "$verify_input_path"
+                      node .github/scripts/release-please-branch-sync.mjs verify < "$verify_input_path" > "$verification_path"
 
-                      case "$(jq -r '.status' <<<"$verification")" in
+                      case "$(jq -r '.status' "$verification_path")" in
                           complete)
                               echo 'Release Please branch synchronization completed and includes the observed main revision.' >> "$GITHUB_STEP_SUMMARY"
                               exit 0

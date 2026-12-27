@@ -568,6 +568,7 @@ function createBranchSyncShellFixture() {
 		'#!/bin/bash',
 		'set -euo pipefail',
 		'printf \'%s\\n\' "$*" >> "$GH_CALLS"',
+		'print_pulls() { if [ -n "${FAKE_PRS_PATH:-}" ]; then cat "$FAKE_PRS_PATH"; else printf \'%s\\n\' "$FAKE_PRS_JSON"; fi; }',
 		'case "$*" in',
 		"  *'pulls?state=open&per_page=100'*)",
 		'    if [ "$GH_SCENARIO" = \'missing\' ]; then',
@@ -575,7 +576,7 @@ function createBranchSyncShellFixture() {
 		'    elif [ "$GH_SCENARIO" = \'changed-head\' ] || [ "$GH_SCENARIO" = \'poll-complete\' ] || [ "$GH_SCENARIO" = \'approval-present\' ]; then',
 		'      printf \'%s\\n\' "$FAKE_UPDATED_PRS_JSON"',
 		'    else',
-		'      printf \'%s\\n\' "$FAKE_PRS_JSON"',
+		'      print_pulls',
 		'    fi',
 		'    ;;',
 		"  *'git/ref/heads/main'*)",
@@ -658,6 +659,7 @@ function branchSyncEnvironment(
 		CURL_CALLS: fixture.curlCallsPath,
 		GH_TOKEN: 'fixture-app-token',
 		GH_SCENARIO: 'behind',
+		FAKE_PRS_PATH: '',
 		FAKE_PRS_JSON: JSON.stringify([[pullRequest]]),
 		FAKE_UPDATED_PRS_JSON: JSON.stringify([[updatedPullRequest]]),
 		FAKE_BASE_JSON: JSON.stringify({
@@ -2570,6 +2572,10 @@ describe('Release Please branch sync workflow contract', () => {
 		expect(branchSyncWorkflow).toContain('for attempt in {1..10}');
 		expect(branchSyncWorkflow).toContain('sleep 2');
 		expect(branchSyncWorkflow).toContain('update_accepted=true');
+		expect(branchSyncWorkflow).toContain('--slurpfile pages');
+		expect(branchSyncWorkflow).toContain('--slurpfile comparisons');
+		expect(branchSyncWorkflow).not.toContain('--argjson pulls');
+		expect(branchSyncWorkflow).not.toContain('--argjson comparison');
 		expect(branchSyncWorkflow).toContain(
 			'The Release Please pull request has release: ready.',
 		);
@@ -2651,6 +2657,47 @@ describe('Release Please branch sync workflow steps', () => {
 			observed_base_sha: BRANCH_SYNC_BASE_SHA,
 		});
 		expect(readFileSync(fixture.curlCallsPath, 'utf8')).toBe('');
+	});
+
+	it('processes a pull request response larger than the per-argument OS limit', () => {
+		const fixture = createBranchSyncShellFixture();
+		const pullRequests = [
+			validBranchSyncPullRequest(),
+			...Array.from({ length: 6 }, (_, index) => {
+				const pullRequest = validBranchSyncPullRequest();
+				return {
+					...pullRequest,
+					number: pullRequest.number + index + 1,
+					body: 'x'.repeat(24_000),
+					head: {
+						...pullRequest.head,
+						ref: `unrelated-release-branch-${index}`,
+					},
+				};
+			}),
+		];
+		const pullRequestsPath = join(
+			fixture.directory,
+			'large-pull-requests.json',
+		);
+		const pullRequestsJson = JSON.stringify([pullRequests]);
+		expect(Buffer.byteLength(pullRequestsJson)).toBeGreaterThan(131_072);
+		writeFileSync(pullRequestsPath, pullRequestsJson);
+
+		runBash(
+			branchSyncPreflightStep,
+			repositoryRoot,
+			branchSyncEnvironment(fixture, {
+				FAKE_PRS_PATH: pullRequestsPath,
+				FAKE_PRS_JSON: '',
+			}),
+		);
+
+		expect(readWorkflowOutputMap(fixture.outputPath)).toMatchObject({
+			action: 'update',
+			pull_number: '234',
+			expected_head_sha: BRANCH_SYNC_HEAD_SHA,
+		});
 	});
 
 	it('stops when the comparison API fails', () => {
