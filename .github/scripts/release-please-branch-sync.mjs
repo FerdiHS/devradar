@@ -72,11 +72,11 @@ function flattenPullRequests(pulls) {
 	return flattened;
 }
 
-function validComparison(comparison, baseSha, headSha) {
+function validComparison(comparison, baseSha) {
 	if (
 		!isObject(comparison) ||
 		comparison.base_commit?.sha !== baseSha ||
-		comparison.head_commit?.sha !== headSha ||
+		!Array.isArray(comparison.commits) ||
 		!Number.isSafeInteger(comparison.ahead_by) ||
 		comparison.ahead_by < 0 ||
 		!Number.isSafeInteger(comparison.behind_by) ||
@@ -140,7 +140,7 @@ export function decideBranchUpdate(
 		!isSha(observedBaseSha) ||
 		pullRequest.base?.sha !== observedBaseSha ||
 		!isSha(pullRequest.head?.sha) ||
-		!validComparison(comparison, observedBaseSha, pullRequest.head.sha)
+		!validComparison(comparison, observedBaseSha)
 	) {
 		return { status: 'invalid' };
 	}
@@ -215,11 +215,7 @@ export function verifyBranchUpdate({
 	}
 	if (
 		updatedPullRequest.base?.sha !== observedBaseSha ||
-		!validComparison(
-			comparison,
-			observedBaseSha,
-			updatedPullRequest.head.sha,
-		)
+		!validComparison(comparison, observedBaseSha)
 	) {
 		return { status: 'invalid' };
 	}

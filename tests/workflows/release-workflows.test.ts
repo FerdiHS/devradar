@@ -125,7 +125,9 @@ type BranchComparison = {
 	ahead_by: number;
 	behind_by: number;
 	base_commit: { sha: string };
-	head_commit: { sha: string };
+	merge_base_commit: { sha: string };
+	total_commits: number;
+	commits: Array<{ sha: string }>;
 };
 
 type BranchSyncPolicy = {
@@ -648,7 +650,6 @@ function branchSyncEnvironment(
 		status: 'ahead',
 		ahead_by: 5,
 		behind_by: 0,
-		head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
 	});
 
 	return testEnvironment({
@@ -2229,7 +2230,9 @@ function branchComparison(
 		ahead_by: 2,
 		behind_by: 3,
 		base_commit: { sha: BRANCH_SYNC_BASE_SHA },
-		head_commit: { sha: BRANCH_SYNC_HEAD_SHA },
+		merge_base_commit: { sha: 'e'.repeat(40) },
+		total_commits: 5,
+		commits: [{ sha: BRANCH_SYNC_HEAD_SHA }],
 		...override,
 	};
 }
@@ -2325,6 +2328,29 @@ describe('Release Please branch sync policy', () => {
 		).toEqual({ status: 'current' });
 	});
 
+	it.each([
+		['identical', 'identical', 0, 0, 'current'],
+		['ahead', 'ahead', 4, 0, 'current'],
+		['behind', 'behind', 0, 3, 'update'],
+		['diverged', 'diverged', 2, 3, 'update'],
+	] as const)(
+		'handles the documented %s compare response without a top-level head_commit',
+		(_name, status, aheadBy, behindBy, expected) => {
+			const comparison = branchComparison({
+				status,
+				ahead_by: aheadBy,
+				behind_by: behindBy,
+			});
+			expect(comparison).not.toHaveProperty('head_commit');
+			expect(
+				decideBranchUpdate(validBranchSyncPullRequest(), {
+					observedBaseSha: BRANCH_SYNC_BASE_SHA,
+					comparison,
+				}),
+			).toMatchObject({ status: expected });
+		},
+	);
+
 	it('updates only when a valid comparison shows main commits missing', () => {
 		expect(
 			decideBranchUpdate(validBranchSyncPullRequest(), {
@@ -2354,7 +2380,7 @@ describe('Release Please branch sync policy', () => {
 
 	it.each([
 		['mismatched base', { base_commit: { sha: 'd'.repeat(40) } }],
-		['mismatched head', { head_commit: { sha: 'd'.repeat(40) } }],
+		['missing commits', { commits: undefined }],
 		['invalid count', { behind_by: -1 }],
 		['unknown status', { status: 'unknown' }],
 		['inconsistent status counts', { status: 'ahead', behind_by: 2 }],
@@ -2400,7 +2426,6 @@ describe('Release Please branch sync policy', () => {
 					status: 'ahead',
 					ahead_by: 5,
 					behind_by: 0,
-					head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
 				}),
 			}),
 		).toEqual({ status: 'complete' });
@@ -2415,7 +2440,6 @@ describe('Release Please branch sync policy', () => {
 			status: 'ahead',
 			ahead_by: 5,
 			behind_by: 0,
-			head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
 		});
 
 		expect(
@@ -2461,7 +2485,6 @@ describe('Release Please branch sync policy', () => {
 					status: 'ahead',
 					ahead_by: 5,
 					behind_by: 0,
-					head_commit: { sha: BRANCH_SYNC_UPDATED_SHA },
 				}),
 			}),
 		).toEqual({ status: 'invalid' });
