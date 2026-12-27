@@ -12,7 +12,8 @@ interfaces.
 scope and non-goals. Detailed activity, note, settings, synchronization, and
 GitHub behavior remain authoritative in the respective [activity](activity.md),
 [person-note](person-note.md), [settings](settings.md), [synchronization](sync.md),
-and [GitHub retrieval](github.md) specifications. This document must not be
+[automated synchronization](automatic-sync.md), and [GitHub retrieval](github.md)
+specifications. This document must not be
 read to relax or replace those contracts.
 
 ## Dependency direction
@@ -85,13 +86,13 @@ must be smoke-tested on the target Obsidian version before release.
 ## Responsibilities and testability
 
 - The **domain** owns the canonical activity representation, followed-person
-  state, schema-v3 validation/migration, canonical global activity-family
+  state, schema-v4 validation/migration, canonical global activity-family
   selection, tracking-start comparisons, activity filtering, deterministic
   ordering, deduplication decisions, sync-state transition rules, and
   managed-section parsing/rendering, as defined by the detailed contracts.
 - The **application** owns follow lifecycle orchestration, Sync One ordering,
-  outcomes, mutation ownership, and the commit ordering between retrieval,
-  note mutation, and persisted state.
+  automatic-trigger coordination, outcomes, mutation ownership, and commit
+  ordering between retrieval, note mutation, and persisted state.
 - The **GitHub adapter** owns `requestUrl()` requests, documented REST request
   construction, HTTP status/headers, pagination-link validation, raw payload
   validation, mapping raw supported GitHub events into canonical activity
@@ -136,8 +137,9 @@ core layers otherwise exchange canonical values and structured results.
 One coarse, process-local application mutation boundary serializes all
 state-changing operations: Sync One; follow and re-follow; note-path and
 tracking-start changes; unfollow; plugin-owned settings saves; global
-activity-family selection saves; global provider-policy updates; and Sync All.
-The implementation mechanism is deliberately unspecified, but it must prevent
+activity-family selection saves; global provider-policy updates; and Sync All,
+including automatic Sync All triggers. The scheduler does not own a separate
+mutation boundary. The implementation mechanism is deliberately unspecified, but it must prevent
 stale configuration commits and overlapping sync/configuration mutations.
 
 Malformed persisted configuration and an already-active synchronization are
@@ -362,7 +364,9 @@ The following are also outside this implementation slice:
 - authentication or private GitHub activity;
 - repository or organisation tracking;
 - automatic username-change inference;
-- startup, scheduled, or real-time synchronization or alerts, including webhooks;
+- real-time synchronization or alerts, including webhooks. Startup and
+  periodic synchronization are governed by
+  [`automatic-sync.md`](automatic-sync.md);
 - exhaustive-history mechanisms;
 - cross-device or distributed locking;
 - standalone CLI support or additional clients.

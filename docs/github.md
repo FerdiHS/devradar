@@ -4,7 +4,9 @@ This document resolves the GitHub retrieval, pagination, rate-limit, and
 failure contract for
 [Issue #64](https://github.com/FerdiHS/devradar/issues/64). It defines provider
 behavior only; it does not implement the GitHub adapter or synchronization
-pipeline.
+pipeline. Automatic trigger timing and notification behavior is defined in the
+[automated synchronization specification](automatic-sync.md); this document
+remains authoritative for every provider request and policy boundary.
 
 ## MVP API boundary
 
@@ -206,7 +208,7 @@ successful state.
 ## Conditional requests and polling
 
 The `v0.2.0` Events retrieval never sends `If-None-Match` and does not use
-ETag-based conditional requests. Each permitted Sync One begins with an
+ETag-based conditional requests. Each permitted sync attempt begins with an
 unconditional first-page request and follows the validated `Link` chain from
 each response. A `304 Not Modified` response is not an accepted Events result
 in v0.2.0 and must fail closed for that person.
@@ -217,9 +219,11 @@ number of seconds and compute the boundary from the response-observation time.
 Missing or malformed required values fail closed. Preserve the latest/maximum
 valid boundary across pages and report it with success or an applicable later
 failure. A newly observed boundary never blocks page 2 or page 3 of the same
-already-started retrieval. If a manual sync starts before that boundary, make
-no Events request and return a successful operational `skipped` outcome with
-the earliest permitted time when available.
+already-started retrieval. If any sync attempt starts before that boundary,
+make no Events request and return a successful operational `skipped` outcome
+with the earliest permitted time when available. An automatic scheduler does
+not wake solely at `pollNotBefore` or create a retry; the next normal periodic
+tick is still governed by [`automatic-sync.md`](automatic-sync.md).
 
 ## Rate-limit observation
 

@@ -7,14 +7,15 @@ filter changes in [Issue #121](https://github.com/FerdiHS/devradar/issues/121),
 and the schema-v3 review/comment families in
 [Issue #142](https://github.com/FerdiHS/devradar/issues/142) and
 [Issue #143](https://github.com/FerdiHS/devradar/issues/143).
-It defines data and behavior, including the global activity-family settings
-control; it does not define GitHub requests, note writing, or synchronization.
+It defines persisted data and settings behavior, including the global
+activity-family settings control. Automatic trigger and result behavior is
+defined in [automated synchronization](automatic-sync.md).
 
 ## Schema version and migration
 
 The persisted settings schema is independent from DevRadar plugin SemVer.
-Schema version `3` is the current interpretation of persisted data. Schema
-versions `1` and `2` are supported migration sources.
+Schema version `4` is the current interpretation of persisted data. Schema
+versions `1`, `2`, and `3` are supported migration sources.
 
 The canonical shape is:
 
@@ -39,6 +40,16 @@ type DevRadarSettingsV3 = {
 	enabledActivityFamilies: Array<
 		'push' | 'pull-request' | 'pull-request-review' | 'issue' | 'comment'
 	>;
+};
+
+type DevRadarSettingsV4 = {
+	schemaVersion: 4;
+	followedPeople: Array<FollowedPersonV1>;
+	githubRequestPolicy?: GitHubRequestPolicyV1;
+	enabledActivityFamilies: Array<
+		'push' | 'pull-request' | 'pull-request-review' | 'issue' | 'comment'
+	>;
+	automaticSync: AutomaticSyncSettingsV1;
 };
 
 type FollowedPersonV1 = {
@@ -71,6 +82,11 @@ followed-person record. `githubRequestPolicy` is plugin-owned global provider
 state, not followed-person configuration. Its absence means that no
 provider-wide rate-limit boundary is currently known.
 
+`AutomaticSyncSettingsV1` is the bounded schema-v4 object defined by
+[`automatic-sync.md`](automatic-sync.md). It stores the independent startup
+and periodic options, notice preference, latest automatic result, and bounded
+notice-condition state. It does not store a run history or provider payload.
+
 Every GitHub request, including identity resolution before a follow association
 exists, must consult `githubRequestPolicy.rateLimitNotBefore`. A future value
 means no request may be started and the operation returns `skipped`. A reached
@@ -79,28 +95,33 @@ person must not clear this global state.
 
 Absent saved data is a valid empty runtime value and is not eagerly written.
 The known legacy value `{}` is valid empty schema-v1 input and is migrated to
-schema V3 with all three original families enabled. Review and Comments are off
-by default for fresh and migrated settings until explicitly selected. A valid
+schema V4 with all three original families enabled and automatic sync disabled.
+Review and Comments are off by default for fresh settings and V1/V2
+migrations until explicitly selected. A valid V3 migration preserves its
+selected families. A valid
 schema-v1 dataset is migrated losslessly for followed people, note paths,
 tracking starts, sync/deduplication state, attempt/success metadata, polling
 metadata, and global provider policy, with the original three families added
-as the default selection. A valid schema-v2 dataset preserves its selected
-families exactly when migrated to V3. Migration is persisted before the
+as the default selection. Valid schema-v2 and schema-v3 datasets preserve their
+selected families exactly when migrated to V4. Every migration adds the
+disabled automatic-sync defaults. Migration is persisted before the
 runtime becomes ready and is performed under the shared application mutation
 boundary; a migration write failure leaves settings in recovery and blocks
 GitHub and note work.
 
-Schema-v1, schema-v2, and schema-v3 values are validated strictly. Schema v1
-rejects the v2-only `enabledActivityFamilies` field, while schemas v2 and v3
-require it. Schema v2 rejects the V3-only families. Arbitrary non-empty
-unversioned objects and malformed values are not heuristically migrated. A
-schema version greater than `3` is a future-schema recovery state: it is not
+Schema-v1, schema-v2, schema-v3, and schema-v4 values are validated strictly.
+Schema v1 rejects the v2-only `enabledActivityFamilies` field. Schemas v2, v3,
+and v4 require it; schema v2 rejects V3-only families. Schema v4 also requires
+a valid `automaticSync` object.
+Arbitrary non-empty unversioned objects and malformed values are not
+heuristically migrated. A schema version greater than `4` is a future-schema
+recovery state: it is not
 partially interpreted, downgraded, discarded, or replaced with defaults. Other
 malformed or unsafe values also fail closed.
 
-Every persisted settings write is validated as schema V3. Runtime settings are
-therefore always schema V3, even when loaded data originated in schema V1 or
-V2.
+Every persisted settings write is validated as schema V4. Runtime settings are
+therefore always schema V4, even when loaded data originated in schema V1,
+V2, or V3.
 
 ### Obsidian plugin-data boundary evidence
 
