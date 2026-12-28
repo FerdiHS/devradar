@@ -38,13 +38,13 @@ migration has completed and persisted. Settings recovery, a future schema, or a
 migration-write failure means the plugin is not ready for automatic triggers.
 Desktop capability checks must also pass before either trigger can start.
 
-At readiness, evaluate Sync on startup once. If enabled and at least one person
-is followed, start one automatic Sync All. The startup opportunity is consumed
-even if the run is skipped or fails, or if no person is followed; adding a
-person later does not create a startup run. It is not retried during the same
-plugin lifecycle. Enabling the option after readiness does not create a
-delayed startup run. A new plugin load creates a new lifecycle and a new
-startup opportunity.
+At readiness, evaluate Sync on startup once. If enabled, start one automatic
+Sync All even when no person is followed. An empty Sync All records an `empty`
+latest status without a notice. The startup opportunity is consumed whether
+the run is empty, skipped, or fails; adding a person later does not create a
+startup run. It is not retried during the same plugin lifecycle. Enabling the
+option after readiness does not create a delayed startup run. A new plugin
+load creates a new lifecycle and a new startup opportunity.
 
 When periodic sync is enabled, its first run is due one full selected interval
 after the setting becomes active. A successful settings save that changes the
@@ -55,6 +55,11 @@ Changing the startup option does not reset the periodic timer, and changing
 periodic sync does not create another startup run. Followed-person, activity
 selection, and provider-policy edits do not reset the timer; a later run uses
 the current saved values.
+
+While settings are in recovery, periodic work is not ready and no timer time
+accumulates. After recovery succeeds and the saved enabled setting becomes
+ready, start a fresh full selected interval; do not run immediately to catch
+up for time spent in recovery.
 
 The 30-minute minimum and one-hour default are cadence choices, not a quota
 safety guarantee. One person can require up to three Events page requests per
@@ -96,16 +101,47 @@ the existing guarded settings path when settings are still ready.
 
 Note processing and settings persistence are asynchronous. If unload begins
 between note preflight and `Vault.process()`, do not start the mutation or
-advance successful state. Once `Vault.process()` has started, await its result;
-if it changed the note and settings remain ready, attempt the paired sync-state
-save through the existing mutation boundary before releasing ownership. If
-that save fails or settings are no longer ready, keep the note change and rely
-on the existing canonical reconciliation recovery contract; do not claim
+advance successful state. If no `Vault.process()` stage is needed and unload
+begins before successful-state persistence starts, do not start a no-op
+successful-state save. Once `Vault.process()` has started, await its result;
+if processing succeeds, attempt the paired sync-state save through the
+existing mutation boundary even when the note content is unchanged. If that
+save fails or settings are no longer ready, keep any note change and rely on
+the existing canonical reconciliation recovery contract; do not claim
 successful state advancement. If unload begins after that settings save starts,
 await its result as part of the in-flight person stage. At every await
 boundary, recheck lifecycle readiness before any new provider request or next
 person. Disabling an option prevents later triggers; it does not cancel or
 roll back a stage that already began.
+
+The mutation and lifecycle coordination boundary must outlive a plugin
+instance within the same Obsidian host. A reload creates a new plugin instance,
+but it must join the same host-lifetime serialized operation tail rather than
+creating a second independent guard. The new instance does not finish settings
+loading, become ready, register automatic triggers, or permit sync commands
+until the prior instance's already-started request and commit stage has
+settled. The previous instance invalidates its lifecycle token on unload and
+does not start another request, retry, person, or note stage after that point.
+If `Vault.process()` has already started, await it and its paired successful-
+state save even when the note result is unchanged; a no-op note result does not
+make the already-started sync-state commit optional. Do not start a successful-
+state save for a person stage that had not reached `Vault.process()` before
+unload.
+Any settings save already started also settles before the next instance can
+load settings.
+
+If an in-flight provider request returns after unload, do not start note work
+or successful-state advancement. Preserve a returned global rate-limit
+observation and per-person polling observation by merging only their validated,
+monotonic boundaries into the latest settings under the host-lifetime mutation
+boundary. Do not advance successful timestamps or deduplication state, and do
+not write the old lifecycle's latest automatic status from that late response.
+The next instance loads settings only after these policy merges and any started
+commit have settled, so it observes the newest state. Because an in-flight
+provider request cannot be assumed cancellable, readiness may remain blocked
+until that request settles; no new lifecycle may bypass the barrier. This
+coordination is limited to instances in the same Obsidian host; it does not
+provide cross-device or cross-window locking.
 
 ## Trigger coordination
 
