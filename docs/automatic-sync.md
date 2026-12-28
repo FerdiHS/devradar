@@ -182,7 +182,9 @@ and `skipped`. The coordinator also records whether a trigger was `busy` or
   person. A provider stop records how many remaining people it skipped, which
   may be zero when provider evidence is observed on the final person. Record
   `nextPermittedAt` only when validated provider state exposes a known
-  boundary; otherwise omit it.
+  boundary; otherwise omit it. Preserve provider-wide evidence from each
+  attempted person even if the returned `SyncAllResult` has no aggregate stop;
+  the automatic status still records the matching provider stop and condition.
 
 Choose the run-level result in this order:
 
@@ -219,6 +221,11 @@ reason is required and the exact unattempted count is required for a completed
 result, including zero. A top-level `failed` result has no outcome counts and
 omits the unknown unattempted count. `empty` has only zero counts and no stop.
 Reject inconsistent status data instead of repairing or inferring fields.
+`conditions` records `person-failure` for person-scoped failures, not for a
+provider-wide rate-limit or incompatibility that is represented by its own
+condition. `provider-rate-limit` and `provider-incompatibility` stop kinds
+require their matching condition. A newly observed future global rate-limit
+boundary requires `provider-rate-limit` whether or not a stop is present.
 
 A run-level automatic result is:
 
@@ -251,21 +258,24 @@ error text, or an unbounded list of people or notices.
 Automatic notices use native in-app Obsidian `Notice`. The preference is
 independent from manual feedback and has four values:
 
-| Preference                        | Notify when                                                                                                    |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `disabled`                        | Never.                                                                                                         |
-| `failures-and-warnings` (default) | An attempted person fails, or the run encounters a rate limit, provider incompatibility, or settings recovery. |
-| `updates-and-warnings`            | The previous cases, or at least one person is `updated`.                                                       |
-| `all-results`                     | Any non-empty run with a person result, including a run with only unchanged results.                           |
+| Preference                        | Notify when                                                                                                                |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `disabled`                        | Never.                                                                                                                     |
+| `failures-and-warnings` (default) | An attempted person fails, or provider evidence establishes rate limiting, provider incompatibility, or settings recovery. |
+| `updates-and-warnings`            | The previous cases, or at least one person is `updated`.                                                                   |
+| `all-results`                     | Any non-empty run with a person result, including a run with only unchanged results.                                       |
 
 There is at most one aggregate notice per automatic run. It reports aggregate
 counts and a short actionable category, not raw provider payloads. Empty,
 busy, ordinary per-person polling, and global policy-only skips produce no
 notice under any preference, including `all-results`; a policy-only skip
 means no new provider or settings condition was discovered during that run.
-An attempted run that encounters a rate limit or provider incompatibility is
-actionable and may be reported under the warning preferences. A settings
-recovery stop is also actionable.
+Provider evidence is actionable even when `SyncAllResult.stop` is absent. A
+recognized rate-limit response is actionable. A successful response that
+exhausts quota and establishes a new future global boundary is also actionable
+because subsequent requests are blocked. A provider-wide incompatibility is
+actionable even when it occurs on the last followed person and skips nobody. A
+settings recovery stop is also actionable.
 
 Evaluate suppression from the condition categories reported at the start of a
 run and the evidence produced by that run. A category absent from
@@ -277,12 +287,22 @@ trigger supersedes this run's latest-status record. Persist this suppression
 update under the mutation boundary as described above. A condition already in
 the reported set does not become reportable again until resolved.
 
-| Condition                  | Evidence that resolves it                                                                                        | What does not resolve it                                   |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `person-failure`           | A later manual or automatic Sync All completes for all currently followed people with no person failures.        | A successful Sync One or a partial Sync All.               |
-| `provider-rate-limit`      | After the saved boundary has passed, a later attempted provider request completes without a rate-limit response. | A timer tick or run skipped by the active boundary.        |
-| `provider-incompatibility` | A later attempted provider run completes without the incompatibility.                                            | A run skipped before any provider request.                 |
-| `settings-recovery`        | Settings validate and persist successfully, returning the application to ready state.                            | A run or trigger that cannot safely read or save settings. |
+| Condition                  | Evidence that resolves it                                                                                                                                                                  | What does not resolve it                                                                                                              |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `person-failure`           | A later manual or automatic Sync All completes for all currently followed people with no person failures.                                                                                  | A successful Sync One or a partial Sync All.                                                                                          |
+| `provider-rate-limit`      | After the saved boundary has passed, a later attempted provider request completes without a rate-limit response and without establishing or extending a future global rate-limit boundary. | A timer tick or run skipped by the active boundary, or a successful response that exhausts quota and records another future boundary. |
+| `provider-incompatibility` | A later attempted provider run completes without the incompatibility.                                                                                                                      | A run skipped before any provider request.                                                                                            |
+| `settings-recovery`        | Settings validate and persist successfully, returning the application to ready state.                                                                                                      | A run or trigger that cannot safely read or save settings.                                                                            |
+
+Derive provider conditions from the attempted provider outcome and its
+validated policy observation, not only from the aggregate stop. A successful
+final Events page with a newly recorded future `rateLimitNotBefore` sets
+`provider-rate-limit` even if every followed person completed and no stop was
+returned. Preserve a provider-rate-limit or provider-incompatibility stop when
+the final person supplies that evidence, with `stop.skippedCount` equal to
+zero. A prior rate-limit boundary that has expired is not itself recovery
+evidence; the later attempted response must leave no recognized rate-limit
+failure and must not record a new or later future boundary.
 
 For example, if a run finds new activity while `person-failure` is already
 reported, the default preference does not notify again for that failure;
