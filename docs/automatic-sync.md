@@ -136,10 +136,17 @@ settings recovery, do not bypass the guard or write invalid settings; the
 in-memory status lasts only for the current ready lifecycle and persisted
 status remains the last safely saved result.
 
-The automatic run saves its result and notice-suppression bits together while
-it owns the boundary. Before that save, it checks that no later trigger
-sequence has been observed. This prevents an older run from replacing a newer
-busy status or its resolution state.
+Trigger sequence orders only `lastAutomaticSync`; it does not order or discard
+condition evidence and does not suppress an otherwise eligible notice. When an
+automatic run completes, apply its resolution and new-condition evidence to
+`reportedUnresolvedConditions` even if a later trigger sequence has already
+been observed. Under the mutation boundary,
+reread and validate current settings. If this run is still the newest trigger,
+save its status with the updated suppression set. If a newer trigger exists,
+leave `lastAutomaticSync` unchanged and save only the updated suppression set.
+The pending busy-status write then saves its newer status while preserving that
+set. A superseded run may not overwrite the newer status, but it must not lose
+the warning or recovery evidence it produced.
 
 A run acquires current settings only through the established boundary and
 honors all existing per-person `pollNotBefore`, global rate-limit, retry,
@@ -239,8 +246,10 @@ Evaluate suppression from the condition categories reported at the start of a
 run and the evidence produced by that run. A category absent from
 `reportedUnresolvedConditions` is new. Include only new actionable categories
 and result classes allowed by the preference in the one aggregate notice.
-After a notice is shown, add its condition categories to the reported set in
-the same guarded settings save as the latest status. A condition already in
+Add the categories included in a shown notice to the reported set. Apply
+resolution evidence even when the preference suppresses the notice or a later
+trigger supersedes this run's latest-status record. Persist this suppression
+update under the mutation boundary as described above. A condition already in
 the reported set does not become reportable again until resolved.
 
 | Condition                  | Evidence that resolves it                                                                                        | What does not resolve it                                   |
