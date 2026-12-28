@@ -168,18 +168,29 @@ during retrieval, do not begin another provider request for that person.
 
 Use the existing Sync All person outcomes: `updated`, `unchanged`, `failed`,
 and `skipped`. The coordinator also records whether a trigger was `busy` or
-`empty` before a person was selected. For a completed Sync All result, count
-the person outcomes and keep the stop kind, unattempted count, and next
-permitted time, when present. `skippedCount` includes person outcomes skipped
-by provider policy and people skipped after a provider-wide stop;
-`unattemptedCount` is separate and comes from a settings-recovery or run
-failure stop.
+`empty` before a person was selected. Map every `SyncAllResult` variant:
+
+- `empty` becomes `empty`, with zero outcome counts and no stop.
+- Top-level `failed` becomes `failed`, with zero outcome counts and a
+  `run-failure` stop containing its reason. This variant contains no selected
+  person count, so omit `unattemptedCount`; do not guess how many people were
+  configured or selected.
+- `completed` counts every person outcome. Copy any stop kind and its details.
+  `skippedCount` includes skipped outcomes plus people skipped after a
+  provider-wide stop. Record exact `unattemptedCount` for a settings-recovery
+  or run-failure stop, including zero when the stop occurs after the last
+  person. A provider stop records how many remaining people it skipped, which
+  may be zero when provider evidence is observed on the final person. Record
+  `nextPermittedAt` only when validated provider state exposes a known
+  boundary; otherwise omit it.
 
 Choose the run-level result in this order:
 
 1. A lock conflict is `busy`; an empty followed-person list is `empty`.
-2. If at least one person is `updated` or `unchanged` and at least one person
-   failed or remained unattempted, the result is `partial`.
+2. If at least one person is `updated` or `unchanged` and there is an attempted
+   person failure, settings-recovery stop, or run-failure stop, the result is
+   `partial`. A run-failure stop remains a failure even when its
+   `unattemptedCount` is zero.
 3. Otherwise, any attempted person failure or a settings-recovery/run-failure
    stop is `failed`.
 4. Otherwise, any `updated` outcome makes the result `updated`.
@@ -190,10 +201,24 @@ Choose the run-level result in this order:
 This precedence makes the classes exclusive. For example, if one person
 updates and a later person's settings save fails, report `partial`, preserve
 the failed outcome and settings-recovery stop, and record the remaining people
-as unattempted. If no person succeeded before that stop, report `failed`.
-Preserve the exact `SyncAllStop.kind` and failure reason in the status so a
-provider stop, settings recovery, and internal/configuration failure remain
-distinguishable.
+as unattempted. If the final person succeeds but the subsequent settings read
+fails, report `partial` and preserve a run-failure stop with zero unattempted
+people. If no person succeeded before either stop, report `failed`. Preserve
+the exact `SyncAllStop.kind` and failure reason so provider stops, settings
+recovery, and internal/configuration failures remain distinguishable.
+
+Validate cross-field consistency before persistence. All outcome counts are
+non-negative safe integers. For a `completed` result, their sum plus
+`unattemptedCount` equals the number of selected people represented by the
+result; `unattemptedCount` is required and is zero without a stop. For a
+provider stop, `stop.skippedCount` is non-negative and is included in
+`skippedCount`; it cannot include a failure reason or unattempted people. For
+a settings-recovery stop, `unattemptedCount` equals the stop's exact
+unattempted count and there is no failure reason. For a run-failure stop, the
+reason is required and the exact unattempted count is required for a completed
+result, including zero. A top-level `failed` result has no outcome counts and
+omits the unknown unattempted count. `empty` has only zero counts and no stop.
+Reject inconsistent status data instead of repairing or inferring fields.
 
 A run-level automatic result is:
 
@@ -308,7 +333,7 @@ type AutomaticSyncSettingsV1 = {
 		unchangedCount: number;
 		failedCount: number;
 		skippedCount: number;
-		unattemptedCount: number;
+		unattemptedCount?: number;
 		stop?: {
 			kind:
 				| 'provider-policy'
@@ -321,6 +346,8 @@ type AutomaticSyncSettingsV1 = {
 				| 'settings-not-ready'
 				| 'configuration'
 				| 'internal';
+			skippedCount?: number;
+			unattemptedCount?: number;
 			nextPermittedAt?: string;
 		};
 		conditions: Array<
