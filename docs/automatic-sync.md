@@ -143,6 +143,22 @@ until that request settles; no new lifecycle may bypass the barrier. This
 coordination is limited to instances in the same Obsidian host; it does not
 provide independent-host locking.
 
+Before attempting to persist a late provider-policy observation, retain it in
+one bounded host-lifetime pending-policy slot. The shared mutation tail
+serializes provider operations, so this slot contains the monotonic maximum
+global rate-limit boundary and, when present, the current person's polling
+boundary and account ID. If persistence fails, keep the observation in this
+slot after the old settings authority enters recovery; unloading that instance
+must not clear it. A new instance may validate the last saved settings, but it
+must merge the pending observation into that candidate and persist it before
+publishing operational readiness or allowing a provider request. If that
+reconciliation write fails, remain fail-closed and retain the observation for
+the next recovery attempt. Clear each pending boundary only after a successful
+save contains an equal or later boundary, or after that boundary has expired.
+An unpersisted global boundary blocks all provider requests until then; an
+unpersisted per-person polling boundary blocks requests for that person. Other
+non-provider settings remain separate from this provider gate.
+
 ## Trigger coordination
 
 The scheduler is one trigger coordinator over the existing Sync All use case.
@@ -457,8 +473,12 @@ cross-host or cross-device synchronization safety.
 The downstream implementation must use fake monotonic clocks and timers for
 deterministic coverage of first-run timing, interval changes, sleep/resume,
 long runs, clock changes, missed ticks, unload, disable, and settings
-recovery. Sanitized provider fixtures must cover per-person polling, global
-rate limits, partial failures, empty/busy skips, and aggregate notice choices.
+recovery. Add a deterministic reload regression that returns a late provider
+boundary after unload, fails its persistence, reloads from the prior saved
+settings, and proves the provider gate remains closed until reconciliation
+succeeds or the pending boundary expires. Sanitized provider fixtures must
+cover per-person polling, global rate limits, partial failures, empty/busy
+skips, and aggregate notice choices.
 Settings tests must cover strict V4 validation, V1/V2/V3 lossless migration,
 migration-write failure, bounded suppression state, and latest-status
 semantics. A Desktop smoke must verify readiness, Notice behavior, and the
