@@ -141,7 +141,7 @@ commit have settled, so it observes the newest state. Because an in-flight
 provider request cannot be assumed cancellable, readiness may remain blocked
 until that request settles; no new lifecycle may bypass the barrier. This
 coordination is limited to instances in the same Obsidian host; it does not
-provide cross-device or cross-window locking.
+provide independent-host locking.
 
 ## Trigger coordination
 
@@ -448,10 +448,11 @@ gate succeeds. Mobile must fail closed before settings persistence, GitHub
 requests, or note work for automatic triggers. Do not change `isDesktopOnly`
 or claim Mobile runtime support as part of this milestone.
 
-The existing mutation boundary is process-local. It prevents overlap inside
-one plugin instance only. Two Obsidian windows or devices sharing a vault can
-still run independently; DevRadar does not promise shared-vault locking or
-cross-device synchronization safety.
+The mutation boundary is process-local and shared across this plugin's
+unload/reload lifecycle within one Obsidian host. It serializes operations from
+the old and new plugin instances in that host. It does not coordinate separate
+Obsidian hosts or devices sharing a vault; DevRadar does not promise
+cross-host or cross-device synchronization safety.
 
 The downstream implementation must use fake monotonic clocks and timers for
 deterministic coverage of first-run timing, interval changes, sleep/resume,
