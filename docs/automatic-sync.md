@@ -281,15 +281,15 @@ boundary requires `provider-rate-limit` whether or not a stop is present.
 
 A run-level automatic result is:
 
-| Run result  | Meaning                                                                                     | Latest status                                                        |
-| ----------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `updated`   | At least one person updated; no person failed.                                              | Record updated and other completed/skipped counts.                   |
-| `partial`   | At least one person updated or unchanged and another person failed or remained unattempted. | Record counts, stop details, and actionable condition categories.    |
-| `unchanged` | At least one person completed, no note changed, and none failed.                            | Record unchanged and skipped counts.                                 |
-| `failed`    | No person succeeded before an attempted failure or settings-recovery/run-failure stop.      | Record counts, stop details, and actionable condition categories.    |
-| `skipped`   | No person succeeded or failed because provider policy prevented all requests.               | Record counts, stop details, and next permitted time when available. |
-| `busy`      | Another sync or settings mutation owned the boundary.                                       | Record that the trigger was skipped as busy.                         |
-| `empty`     | No followed people were configured.                                                         | Record that there was nobody to sync.                                |
+| Run result  | Meaning                                                                                                                        | Latest status                                                        |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `updated`   | At least one person updated; no person failed.                                                                                 | Record updated and other completed/skipped counts.                   |
+| `partial`   | At least one person is `updated` or `unchanged` and a person or run-level failure occurred, even with zero unattempted people. | Record counts, stop details, and actionable condition categories.    |
+| `unchanged` | At least one person completed, no note changed, and none failed.                                                               | Record unchanged and skipped counts.                                 |
+| `failed`    | No person succeeded before an attempted failure or settings-recovery/run-failure stop.                                         | Record counts, stop details, and actionable condition categories.    |
+| `skipped`   | No person succeeded or failed because provider policy prevented all requests.                                                  | Record counts, stop details, and next permitted time when available. |
+| `busy`      | Another sync or settings mutation owned the boundary.                                                                          | Record that the trigger was skipped as busy.                         |
+| `empty`     | No followed people were configured.                                                                                            | Record that there was nobody to sync.                                |
 
 The latest automatic status is one bounded record, not a history. It includes
 the last observed trigger time, trigger (`startup` or `periodic`), run
