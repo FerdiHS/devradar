@@ -68,6 +68,7 @@ export type SettingsAuthority = SettingsApplicationHost & {
 	saveActivityFamilies(
 		families: readonly ActivityFamily[],
 	): Promise<SettingsSaveResult>;
+	/** Applies a preference patch to the latest settings under the mutation guard, preserving runtime status; changing notice preference clears reported conditions. */
 	saveAutomaticPreferences(
 		change: AutomaticSyncPreferenceChange,
 	): Promise<SettingsSaveResult>;
