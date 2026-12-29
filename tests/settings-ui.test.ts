@@ -121,6 +121,28 @@ function renderedDefinition(
 	return controlEl;
 }
 
+type SettingsPresentation = 'declarative' | 'imperative';
+
+function automaticControl(
+	view: ReturnType<typeof tabFor>,
+	presentation: SettingsPresentation,
+	id: string,
+): FakeElement {
+	const nameById: Record<string, string> = {
+		'devradar-sync-on-startup': 'Sync on startup',
+		'devradar-periodic-sync': 'Periodic Sync All',
+		'devradar-periodic-sync-interval': 'Periodic sync interval',
+		'devradar-automatic-notice-preference': 'Automatic notice preference',
+	};
+	const root =
+		presentation === 'imperative'
+			? view.root
+			: renderedDefinition(view.tab, nameById[id] ?? '');
+	const control = allElements(root).find((element) => element.id === id);
+	if (!control) throw new Error(`expected automatic setting control: ${id}`);
+	return control;
+}
+
 const readyEmpty: SettingsRuntimeState = {
 	kind: 'ready',
 	settings: {
@@ -256,6 +278,173 @@ const ordinaryMalformed = {
 };
 
 describe('DevRadarSettingTab declarative settings UI', () => {
+	it.each(['declarative', 'imperative'] as const)(
+		'persists each automatic preference change through the %s presentation',
+		async (presentation) => {
+			const emptySettings = createEmptySettingsV4();
+			const settings = {
+				...emptySettings,
+				automaticSync: {
+					...emptySettings.automaticSync,
+					periodicSyncEnabled: true,
+					periodicSyncIntervalMinutes: 120 as const,
+				},
+			};
+			const view = tabFor({ kind: 'ready', settings });
+			if (presentation === 'imperative') view.tab.display();
+
+			const startup = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			startup.checked = true;
+			startup.emit('change');
+			await Promise.resolve();
+
+			const periodic = automaticControl(
+				view,
+				presentation,
+				'devradar-periodic-sync',
+			);
+			periodic.checked = false;
+			periodic.emit('change');
+			await Promise.resolve();
+
+			const interval = automaticControl(
+				view,
+				presentation,
+				'devradar-periodic-sync-interval',
+			);
+			expect(interval.value).toBe('120');
+			interval.value = '240';
+			interval.emit('change');
+			await Promise.resolve();
+
+			const notice = automaticControl(
+				view,
+				presentation,
+				'devradar-automatic-notice-preference',
+			);
+			notice.value = 'all-results';
+			notice.emit('change');
+			await Promise.resolve();
+
+			expect(view.saveAutomaticPreferences.mock.calls).toEqual([
+				[{ syncOnStartup: true }],
+				[{ periodicSyncEnabled: false }],
+				[{ periodicSyncIntervalMinutes: 240 }],
+				[{ noticePreference: 'all-results' }],
+			]);
+		},
+	);
+
+	it.each(['declarative', 'imperative'] as const)(
+		'blocks overlapping automatic preference saves and displays committed state in the %s presentation',
+		async (presentation) => {
+			let resolveSave!: (
+				result: Awaited<
+					ReturnType<SettingsTabHost['saveAutomaticPreferences']>
+				>,
+			) => void;
+			const view = tabFor(readyEmpty);
+			view.saveAutomaticPreferences.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveSave = resolve;
+					}),
+			);
+			if (presentation === 'imperative') view.tab.display();
+
+			const startup = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			startup.checked = true;
+			startup.emit('change');
+			await Promise.resolve();
+			const pendingControl = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			expect(pendingControl.disabled).toBe(true);
+			pendingControl.checked = false;
+			pendingControl.emit('change');
+			expect(view.saveAutomaticPreferences).toHaveBeenCalledTimes(1);
+
+			const emptySettings = createEmptySettingsV4();
+			const committedSettings = {
+				...emptySettings,
+				automaticSync: {
+					...emptySettings.automaticSync,
+					syncOnStartup: true,
+				},
+			};
+			view.setState({ kind: 'ready', settings: committedSettings });
+			resolveSave({ kind: 'saved', settings: committedSettings });
+			await Promise.resolve();
+			await Promise.resolve();
+
+			const committedControl = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			expect(committedControl.checked).toBe(true);
+			expect(committedControl.disabled).toBe(false);
+		},
+	);
+
+	it.each(['declarative', 'imperative'] as const)(
+		'recovers after an automatic preference write failure in the %s presentation',
+		async (presentation) => {
+			let resolveSave!: (
+				result: Awaited<
+					ReturnType<SettingsTabHost['saveAutomaticPreferences']>
+				>,
+			) => void;
+			const view = tabFor(readyEmpty);
+			view.saveAutomaticPreferences.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveSave = resolve;
+					}),
+			);
+			if (presentation === 'imperative') view.tab.display();
+
+			const startup = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			startup.checked = true;
+			startup.emit('change');
+			view.setState({
+				kind: 'recovery',
+				diagnostic: { kind: 'write-failure' },
+			});
+			resolveSave({ kind: 'write-failure' });
+			await Promise.resolve();
+			await Promise.resolve();
+
+			if (presentation === 'imperative') {
+				expect(
+					allElements(view.root)
+						.map((element) => element.text)
+						.join('\n'),
+				).toContain('Settings need attention.');
+			} else {
+				expect(
+					flattenDefinitions(getSettingDefinitions(view.tab)).some(
+						(row) => row.name === 'Settings recovery details',
+					),
+				).toBe(true);
+			}
+		},
+	);
+
 	it('exposes accessible searchable automatic preferences and saves only user changes', async () => {
 		const view = tabFor({
 			kind: 'ready',
