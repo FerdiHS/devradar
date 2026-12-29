@@ -426,6 +426,20 @@ describe('schema-v4 automatic settings validation', () => {
 				NOW,
 			),
 		).toMatchObject({ ok: false });
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						...status,
+						result: 'updated',
+						updatedCount: 1,
+						failedCount: 0,
+						conditions: ['person-failure'],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: false });
 	});
 
 	it('does not classify a provider-wide failure as a person failure', () => {
@@ -447,6 +461,32 @@ describe('schema-v4 automatic settings validation', () => {
 							skippedCount: 0,
 						},
 						conditions: ['provider-rate-limit'],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
+	it('accepts provider-incompatibility failures without a person-failure condition', () => {
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						observedAt: NOW,
+						triggerSequence: 1,
+						trigger: 'periodic',
+						result: 'failed',
+						updatedCount: 0,
+						unchangedCount: 0,
+						failedCount: 1,
+						skippedCount: 0,
+						unattemptedCount: 0,
+						stop: {
+							kind: 'provider-incompatibility',
+							skippedCount: 0,
+						},
+						conditions: ['provider-incompatibility'],
 					},
 				}),
 				NOW,
