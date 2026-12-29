@@ -1256,6 +1256,7 @@ function validateStatusConsistency(
 		!conditions.includes('settings-recovery')
 	)
 		return bad();
+	if (conditions.includes('person-failure') !== failedCount > 0) return bad();
 	if (
 		conditions.includes('provider-rate-limit') &&
 		stop?.kind === 'provider-incompatibility'
@@ -1270,7 +1271,7 @@ function validateStatusConsistency(
 			stop.skippedCount === undefined ||
 			stop.reason !== undefined ||
 			stop.unattemptedCount !== undefined ||
-			unattemptedCount !== undefined ||
+			unattemptedCount !== 0 ||
 			stop.skippedCount > skippedCount
 		)
 			return bad();
@@ -1301,12 +1302,7 @@ function validateStatusConsistency(
 		unattemptedCount !== 0
 	)
 		return bad();
-	const providerStop =
-		stop?.kind === 'provider-policy' ||
-		stop?.kind === 'provider-rate-limit' ||
-		stop?.kind === 'provider-incompatibility';
 	if (
-		!providerStop &&
 		(result === 'updated' ||
 			result === 'unchanged' ||
 			result === 'partial' ||
@@ -1352,12 +1348,14 @@ function validateStatusConsistency(
 		result === 'skipped' &&
 		(successCount > 0 ||
 			failedCount > 0 ||
-			stop === undefined ||
-			![
-				'provider-policy',
-				'provider-rate-limit',
-				'provider-incompatibility',
-			].includes(stop.kind))
+			skippedCount === 0 ||
+			unattemptedCount !== 0 ||
+			(stop !== undefined &&
+				![
+					'provider-policy',
+					'provider-rate-limit',
+					'provider-incompatibility',
+				].includes(stop.kind)))
 	)
 		return bad();
 	if (

@@ -342,6 +342,7 @@ describe('schema-v4 automatic settings validation', () => {
 			unchangedCount: 0,
 			failedCount: 0,
 			skippedCount: 1,
+			unattemptedCount: 0,
 			conditions: ['provider-rate-limit'],
 			stop: {
 				kind: 'provider-rate-limit',
@@ -359,6 +360,7 @@ describe('schema-v4 automatic settings validation', () => {
 			{ ...baseStatus, triggerSequence: Number.MAX_SAFE_INTEGER + 1 },
 			{ ...baseStatus, skippedCount: -1 },
 			{ ...baseStatus, conditions: [] },
+			{ ...baseStatus, unattemptedCount: undefined },
 			{
 				...baseStatus,
 				stop: { kind: 'provider-rate-limit', skippedCount: 2 },
@@ -371,6 +373,57 @@ describe('schema-v4 automatic settings validation', () => {
 				),
 			).toMatchObject({ ok: false });
 		}
+	});
+
+	it('accepts per-person polling skips without a provider-wide stop', () => {
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						observedAt: NOW,
+						triggerSequence: 1,
+						trigger: 'periodic',
+						result: 'skipped',
+						updatedCount: 0,
+						unchangedCount: 0,
+						failedCount: 0,
+						skippedCount: 2,
+						unattemptedCount: 0,
+						conditions: [],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
+	it('requires a person-failure condition when a person failed', () => {
+		const status = {
+			observedAt: NOW,
+			triggerSequence: 1,
+			trigger: 'periodic',
+			result: 'partial',
+			updatedCount: 1,
+			unchangedCount: 0,
+			failedCount: 1,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			conditions: ['person-failure'],
+		};
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({ lastAutomaticSync: status }),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: { ...status, conditions: [] },
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: false });
 	});
 
 	it('rejects malformed and future V4 settings without repairing them', () => {
