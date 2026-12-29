@@ -16,7 +16,8 @@ import { ACTIVITY_FAMILIES, createIssueActivity } from '../src/domain/activity';
 import { renderNewPersonNote } from '../src/domain/person-note';
 import {
 	createEmptyPersonSyncState,
-	type DevRadarSettingsV3,
+	createDefaultAutomaticSyncSettings,
+	type DevRadarSettingsV4,
 	type FollowedPersonV1,
 } from '../src/domain/settings';
 import type { SyncOneResult } from '../src/application/sync-one';
@@ -34,13 +35,14 @@ const person = (
 	...patch,
 });
 
-const settings = (people: readonly FollowedPersonV1[]): DevRadarSettingsV3 => ({
-	schemaVersion: 3,
+const settings = (people: readonly FollowedPersonV1[]): DevRadarSettingsV4 => ({
+	schemaVersion: 4,
 	followedPeople: [...people],
 	enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+	automaticSync: createDefaultAutomaticSyncSettings(),
 });
 
-const ready = (value: DevRadarSettingsV3): SettingsRuntimeState => ({
+const ready = (value: DevRadarSettingsV4): SettingsRuntimeState => ({
 	kind: 'ready',
 	settings: value,
 });
@@ -74,7 +76,7 @@ describe('Sync All application', () => {
 		const invalid = {
 			...settings([person('octocat', '20')]),
 			schemaVersion: 1,
-		} as unknown as DevRadarSettingsV3;
+		} as unknown as DevRadarSettingsV4;
 		const executor: Pick<SyncPersonExecutor, 'execute'> = {
 			execute: vi.fn(),
 		};
@@ -192,7 +194,7 @@ describe('Sync All application', () => {
 		const settingsAuthority = {
 			getSettingsState: () => runtime,
 			saveCandidateWithinMutation: async (
-				candidate: DevRadarSettingsV3,
+				candidate: DevRadarSettingsV4,
 			) => {
 				runtime = ready(candidate);
 				return { kind: 'saved' as const, settings: candidate };

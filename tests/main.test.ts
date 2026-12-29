@@ -56,12 +56,19 @@ import {
 } from '../src/domain/person-note';
 
 const EMPTY = {
-	schemaVersion: 3,
+	schemaVersion: 4,
 	followedPeople: [],
 	enabledActivityFamilies: ['push', 'pull-request', 'issue'],
+	automaticSync: {
+		syncOnStartup: false,
+		periodicSyncEnabled: false,
+		periodicSyncIntervalMinutes: 60,
+		noticePreference: 'failures-and-warnings',
+		reportedUnresolvedConditions: [],
+	},
 };
 const FOLLOWED = {
-	schemaVersion: 3,
+	schemaVersion: 4,
 	followedPeople: [
 		{
 			username: 'octocat',
@@ -72,6 +79,13 @@ const FOLLOWED = {
 		},
 	],
 	enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+	automaticSync: {
+		syncOnStartup: false,
+		periodicSyncEnabled: false,
+		periodicSyncIntervalMinutes: 60,
+		noticePreference: 'failures-and-warnings',
+		reportedUnresolvedConditions: [],
+	},
 };
 
 type RegisteredCommand = { callback?: () => unknown };
@@ -253,7 +267,7 @@ describe('DevRadarPlugin settings lifecycle', () => {
 			},
 			{
 				loadData: async () => ({
-					schemaVersion: 4,
+					schemaVersion: 5,
 					followedPeople: [],
 				}),
 				diagnostic: {

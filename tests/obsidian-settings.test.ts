@@ -5,11 +5,13 @@ import {
 } from '../src/adapters/obsidian-settings';
 import { ACTIVITY_FAMILIES } from '../src/domain/activity';
 import {
-	createEmptySettingsV3,
+	createEmptySettingsV4,
 	migrateSettingsV1ToV3,
 	migrateSettingsV2ToV3,
+	migrateSettingsV3ToV4,
 	type DevRadarSettingsV1,
 	type DevRadarSettingsV2,
+	type DevRadarSettingsV3,
 } from '../src/domain/settings';
 
 const NOW = '2026-08-23T00:00:00.000Z';
@@ -59,7 +61,7 @@ function validSettingsV2(): DevRadarSettingsV2 {
 	};
 }
 
-function validSettingsV3() {
+function validSettingsV3(): DevRadarSettingsV3 {
 	return {
 		schemaVersion: 3,
 		followedPeople: [],
@@ -77,7 +79,7 @@ describe('ObsidianSettingsPersistence', () => {
 
 		expect(await persistence.load()).toEqual({
 			kind: 'loaded',
-			settings: createEmptySettingsV3(),
+			settings: createEmptySettingsV4(),
 			needsMigration: false,
 		});
 		expect(dataStore.saved).toEqual([]);
@@ -113,7 +115,7 @@ describe('ObsidianSettingsPersistence', () => {
 
 		expect(await persistence.load()).toEqual({
 			kind: 'loaded',
-			settings: createEmptySettingsV3(),
+			settings: createEmptySettingsV4(),
 			needsMigration: true,
 		});
 		expect(dataStore.saved).toEqual([]);
@@ -130,7 +132,7 @@ describe('ObsidianSettingsPersistence', () => {
 
 		expect(result).toEqual({
 			kind: 'loaded',
-			settings: migrateSettingsV1ToV3(input),
+			settings: migrateSettingsV3ToV4(migrateSettingsV1ToV3(input)),
 			needsMigration: true,
 		});
 		if (result.kind === 'loaded') expect(result.settings).not.toBe(input);
@@ -146,13 +148,13 @@ describe('ObsidianSettingsPersistence', () => {
 
 		expect(await persistence.load()).toEqual({
 			kind: 'loaded',
-			settings: migrateSettingsV2ToV3(input),
+			settings: migrateSettingsV3ToV4(migrateSettingsV2ToV3(input)),
 			needsMigration: true,
 		});
 		expect(dataStore.saved).toEqual([]);
 	});
 
-	it('loads V3 settings without scheduling another migration write', async () => {
+	it('migrates V3 settings to V4 before settings become ready', async () => {
 		const input = validSettingsV3();
 		const dataStore = store(async () => input);
 		const persistence = new ObsidianSettingsPersistence(
@@ -162,10 +164,59 @@ describe('ObsidianSettingsPersistence', () => {
 
 		expect(await persistence.load()).toEqual({
 			kind: 'loaded',
-			settings: input,
-			needsMigration: false,
+			settings: migrateSettingsV3ToV4(input),
+			needsMigration: true,
 		});
 		expect(dataStore.saved).toEqual([]);
+	});
+
+	it('preserves V3 identity, note, sync, family, and provider state in V4', async () => {
+		const input: DevRadarSettingsV3 = {
+			schemaVersion: 3,
+			followedPeople: [
+				{
+					username: 'octocat',
+					githubAccountId: '583231',
+					notePath: 'People/octocat.md',
+					trackingStart: {
+						mode: 'from-date',
+						at: '2026-08-01T00:00:00.000Z',
+					},
+					syncState: {
+						lastAttemptAt: '2026-08-22T10:00:00.000Z',
+						lastSuccessfulSyncAt: '2026-08-22T10:01:00.000Z',
+						seenEvents: [
+							{ id: '123', createdAt: '2026-08-21T12:00:00Z' },
+						],
+						github: { pollNotBefore: '2026-08-24T00:00:00.000Z' },
+					},
+				},
+			],
+			githubRequestPolicy: {
+				rateLimitNotBefore: '2026-08-25T00:00:00.000Z',
+			},
+			enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+		};
+		const persistence = new ObsidianSettingsPersistence(
+			store(async () => input),
+			() => NOW,
+		);
+
+		expect(await persistence.load()).toEqual({
+			kind: 'loaded',
+			settings: {
+				...input,
+				schemaVersion: 4,
+				automaticSync: {
+					syncOnStartup: false,
+					periodicSyncEnabled: false,
+					periodicSyncIntervalMinutes: 60,
+					noticePreference: 'failures-and-warnings',
+					reportedUnresolvedConditions: [],
+				},
+			},
+			needsMigration: true,
+		});
 	});
 
 	it('uses a fresh current instant for each load', async () => {
@@ -182,7 +233,7 @@ describe('ObsidianSettingsPersistence', () => {
 		expect((await persistence.load()).kind).toBe('recovery');
 		expect(await persistence.load()).toEqual({
 			kind: 'loaded',
-			settings: migrateSettingsV1ToV3(input),
+			settings: migrateSettingsV3ToV4(migrateSettingsV1ToV3(input)),
 			needsMigration: true,
 		});
 		expect(currentInstant).toHaveBeenCalledTimes(2);
@@ -204,7 +255,7 @@ describe('ObsidianSettingsPersistence', () => {
 
 	it('classifies a future schema before validator error ordering can hide it', async () => {
 		const persistence = new ObsidianSettingsPersistence(
-			store(async () => ({ schemaVersion: 4, unknownField: true })),
+			store(async () => ({ schemaVersion: 5, unknownField: true })),
 			() => NOW,
 		);
 
@@ -223,7 +274,7 @@ describe('ObsidianSettingsPersistence', () => {
 
 	it('keeps future-schema classification when schemaVersion is the first error', async () => {
 		const persistence = new ObsidianSettingsPersistence(
-			store(async () => ({ schemaVersion: 4 })),
+			store(async () => ({ schemaVersion: 5 })),
 			() => NOW,
 		);
 
@@ -240,7 +291,7 @@ describe('ObsidianSettingsPersistence', () => {
 			get: () => 'octocat',
 		});
 		const persistence = new ObsidianSettingsPersistence(
-			store(async () => ({ schemaVersion: 4, followedPeople: [person] })),
+			store(async () => ({ schemaVersion: 5, followedPeople: [person] })),
 			() => NOW,
 		);
 
@@ -387,15 +438,17 @@ describe('ObsidianSettingsPersistence', () => {
 			dataStore,
 			() => NOW,
 		);
-		const candidate = validSettingsV3();
+		const candidate = migrateSettingsV3ToV4(validSettingsV3());
 
 		const result = await persistence.save(candidate);
 
 		expect(result).toEqual({
 			kind: 'saved',
-			settings: validSettingsV3(),
+			settings: migrateSettingsV3ToV4(validSettingsV3()),
 		});
-		expect(dataStore.saved).toEqual([validSettingsV3()]);
+		expect(dataStore.saved).toEqual([
+			migrateSettingsV3ToV4(validSettingsV3()),
+		]);
 		expect(dataStore.saved[0]).not.toBe(candidate);
 	});
 
@@ -409,7 +462,9 @@ describe('ObsidianSettingsPersistence', () => {
 			() => NOW,
 		);
 
-		expect(await persistence.save(validSettingsV3())).toEqual({
+		expect(
+			await persistence.save(migrateSettingsV3ToV4(validSettingsV3())),
+		).toEqual({
 			kind: 'write-failure',
 		});
 	});

@@ -7,6 +7,7 @@ import {
 	type SettingDefinitionItem,
 } from 'obsidian';
 import { ACTIVITY_FAMILIES, type ActivityFamily } from './domain/activity';
+import type { AutomaticSyncSettingsV1 } from './domain/settings';
 import {
 	isResettableSettingsDiagnostic,
 	type SettingsApplicationHost,
@@ -42,6 +43,9 @@ export type SettingsTabHost = SettingsApplicationHost & {
 	): Promise<NotePathChangeResult>;
 	saveActivityFamilies(
 		families: readonly ActivityFamily[],
+	): Promise<import('./application/settings').SettingsSaveResult>;
+	saveAutomaticPreferences(
+		change: import('./application/settings').AutomaticSyncPreferenceChange,
 	): Promise<import('./application/settings').SettingsSaveResult>;
 };
 
@@ -94,6 +98,7 @@ export class DevRadarSettingTab extends PluginSettingTab {
 	private activityFamiliesDraft?: ActivityFamily[];
 	private activitySavePending = false;
 	private activitySaveStatus?: string;
+	private automaticSyncSavePending = false;
 
 	constructor(
 		app: App,
@@ -190,6 +195,92 @@ export class DevRadarSettingTab extends PluginSettingTab {
 			render: (setting) =>
 				this.renderActivitySave(setting.controlEl, refresh),
 		});
+		const automaticItems: SettingDefinition[] = [
+			{
+				name: 'Sync on startup',
+				desc: 'Run Sync All once when DevRadar becomes ready.',
+				render: (setting) =>
+					this.renderAutomaticToggle(
+						setting.controlEl,
+						'sync-on-startup',
+						'Sync on startup',
+						settings.automaticSync.syncOnStartup,
+						{
+							syncOnStartup:
+								!settings.automaticSync.syncOnStartup,
+						},
+						refresh,
+					),
+			},
+			{
+				name: 'Periodic Sync All',
+				desc: 'Run Sync All on a repeating interval while Obsidian Desktop is open.',
+				render: (setting) =>
+					this.renderAutomaticToggle(
+						setting.controlEl,
+						'periodic-sync',
+						'Periodic Sync All',
+						settings.automaticSync.periodicSyncEnabled,
+						{
+							periodicSyncEnabled:
+								!settings.automaticSync.periodicSyncEnabled,
+						},
+						refresh,
+					),
+			},
+			{
+				name: 'Periodic sync interval',
+				desc: 'The selected interval is retained while periodic sync is disabled.',
+				render: (setting) =>
+					this.renderAutomaticSelect(
+						setting.controlEl,
+						'periodic-sync-interval',
+						'Periodic sync interval',
+						String(
+							settings.automaticSync.periodicSyncIntervalMinutes,
+						),
+						[
+							['30', '30 minutes'],
+							['60', '1 hour'],
+							['120', '2 hours'],
+							['240', '4 hours'],
+						],
+						(value) => ({
+							periodicSyncIntervalMinutes: Number(value) as
+								30 | 60 | 120 | 240,
+						}),
+						refresh,
+					),
+			},
+			{
+				name: 'Automatic notice preference',
+				desc: 'Choose which automatic results can show an in-app notice.',
+				render: (setting) =>
+					this.renderAutomaticSelect(
+						setting.controlEl,
+						'automatic-notice-preference',
+						'Automatic notice preference',
+						settings.automaticSync.noticePreference,
+						[
+							['disabled', 'Disabled'],
+							['failures-and-warnings', 'Failures and warnings'],
+							['updates-and-warnings', 'Updates and warnings'],
+							['all-results', 'All results'],
+						],
+						(value) => ({
+							noticePreference:
+								value as AutomaticSyncSettingsV1['noticePreference'],
+						}),
+						refresh,
+					),
+			},
+			{
+				name: 'About automated synchronization',
+				searchable: false,
+				render: (setting) =>
+					this.renderAutomaticSyncExplanation(setting.controlEl),
+			},
+		];
 		if (this.activitySaveStatus !== undefined) {
 			activityItems.push({
 				name: 'Activity filter status',
@@ -286,6 +377,11 @@ export class DevRadarSettingTab extends PluginSettingTab {
 		}
 
 		return [
+			{
+				type: 'group',
+				heading: 'Automated synchronization',
+				items: automaticItems,
+			},
 			{
 				type: 'group',
 				heading: 'Activity families',
@@ -489,6 +585,80 @@ export class DevRadarSettingTab extends PluginSettingTab {
 			this.activityFamiliesDraft === undefined;
 		button.addEventListener('click', () =>
 			this.submitActivityFilters(refresh, button),
+		);
+	}
+
+	private renderAutomaticToggle(
+		containerEl: HTMLElement,
+		id: string,
+		labelText: string,
+		checked: boolean,
+		change: import('./application/settings').AutomaticSyncPreferenceChange,
+		refresh: SettingsRefresh,
+	): void {
+		const label = containerEl.createEl('label', { text: labelText });
+		const input = containerEl.createEl('input');
+		input.id = `devradar-${id}`;
+		input.type = 'checkbox';
+		input.checked = checked;
+		input.disabled = this.automaticSyncSavePending;
+		label.htmlFor = input.id;
+		input.addEventListener('change', () =>
+			this.submitAutomaticPreferences(change, refresh),
+		);
+	}
+
+	private renderAutomaticSelect(
+		containerEl: HTMLElement,
+		id: string,
+		labelText: string,
+		selected: string,
+		options: readonly (readonly [string, string])[],
+		toChange: (
+			value: string,
+		) => import('./application/settings').AutomaticSyncPreferenceChange,
+		refresh: SettingsRefresh,
+	): void {
+		const label = containerEl.createEl('label', { text: labelText });
+		const select = containerEl.createEl('select');
+		select.id = `devradar-${id}`;
+		select.disabled = this.automaticSyncSavePending;
+		label.htmlFor = select.id;
+		for (const [value, text] of options) {
+			const option = select.createEl('option', { text });
+			option.value = value;
+		}
+		select.value = selected;
+		select.addEventListener('change', () =>
+			this.submitAutomaticPreferences(toChange(select.value), refresh),
+		);
+	}
+
+	private renderAutomaticSyncExplanation(containerEl: HTMLElement): void {
+		containerEl.createEl('p', {
+			text: 'Automated sync is opt-in and runs only in Obsidian Desktop while it is open. It is not real-time; GitHub activity can be recent, limited, or delayed, and rate limits and polling limits still apply.',
+		});
+		containerEl.createEl('p', {
+			text: 'On Obsidian Mobile, automatic sync settings cannot be enabled.',
+		});
+	}
+
+	private submitAutomaticPreferences(
+		change: import('./application/settings').AutomaticSyncPreferenceChange,
+		refresh: SettingsRefresh,
+	): void {
+		if (this.automaticSyncSavePending) return;
+		this.automaticSyncSavePending = true;
+		refresh();
+		void this.host.saveAutomaticPreferences(change).then(
+			() => {
+				this.automaticSyncSavePending = false;
+				refresh();
+			},
+			() => {
+				this.automaticSyncSavePending = false;
+				refresh();
+			},
 		);
 	}
 
@@ -1116,11 +1286,7 @@ export class DevRadarSettingTab extends PluginSettingTab {
 		containerEl.empty();
 		const state = this.host.getSettingsState();
 		if (state.kind === 'ready') {
-			this.displayReady(
-				containerEl,
-				state.settings.followedPeople,
-				state.settings.enabledActivityFamilies,
-			);
+			this.displayReady(containerEl, state.settings);
 			return;
 		}
 
@@ -1149,18 +1315,17 @@ export class DevRadarSettingTab extends PluginSettingTab {
 
 	private displayReady(
 		containerEl: HTMLElement,
-		followedPeople: readonly {
-			username: string;
-			githubAccountId: string;
-			notePath: string;
-			trackingStart: {
-				mode: 'from-now' | 'available-recent' | 'from-date';
-				at?: string;
-			};
-		}[],
-		enabledActivityFamilies: readonly ActivityFamily[],
+		settings: ReadySettings,
 	): void {
-		this.displayActivityFilters(containerEl, enabledActivityFamilies);
+		this.displayAutomaticSyncPreferences(
+			containerEl,
+			settings.automaticSync,
+		);
+		this.displayActivityFilters(
+			containerEl,
+			settings.enabledActivityFamilies,
+		);
+		const followedPeople = settings.followedPeople;
 		containerEl.createEl('p', { text: 'Follow a GitHub user' });
 		const usernameLabel = containerEl.createEl('label', {
 			text: 'GitHub username',
@@ -1308,6 +1473,64 @@ export class DevRadarSettingTab extends PluginSettingTab {
 		);
 		if (this.activitySaveStatus !== undefined)
 			containerEl.createEl('p', { text: this.activitySaveStatus });
+	}
+
+	private displayAutomaticSyncPreferences(
+		containerEl: HTMLElement,
+		settings: AutomaticSyncSettingsV1,
+	): void {
+		containerEl.createEl('p', { text: 'Automated synchronization' });
+		this.renderAutomaticToggle(
+			containerEl,
+			'sync-on-startup',
+			'Sync on startup',
+			settings.syncOnStartup,
+			{ syncOnStartup: !settings.syncOnStartup },
+			() => this.display(),
+		);
+		this.renderAutomaticToggle(
+			containerEl,
+			'periodic-sync',
+			'Periodic Sync All',
+			settings.periodicSyncEnabled,
+			{ periodicSyncEnabled: !settings.periodicSyncEnabled },
+			() => this.display(),
+		);
+		this.renderAutomaticSelect(
+			containerEl,
+			'periodic-sync-interval',
+			'Periodic sync interval',
+			String(settings.periodicSyncIntervalMinutes),
+			[
+				['30', '30 minutes'],
+				['60', '1 hour'],
+				['120', '2 hours'],
+				['240', '4 hours'],
+			],
+			(value) => ({
+				periodicSyncIntervalMinutes: Number(value) as
+					30 | 60 | 120 | 240,
+			}),
+			() => this.display(),
+		);
+		this.renderAutomaticSelect(
+			containerEl,
+			'automatic-notice-preference',
+			'Automatic notice preference',
+			settings.noticePreference,
+			[
+				['disabled', 'Disabled'],
+				['failures-and-warnings', 'Failures and warnings'],
+				['updates-and-warnings', 'Updates and warnings'],
+				['all-results', 'All results'],
+			],
+			(value) => ({
+				noticePreference:
+					value as AutomaticSyncSettingsV1['noticePreference'],
+			}),
+			() => this.display(),
+		);
+		this.renderAutomaticSyncExplanation(containerEl);
 	}
 
 	private draft(): FollowDraft | undefined {

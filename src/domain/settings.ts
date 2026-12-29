@@ -38,6 +38,71 @@ export type DevRadarSettingsV3 = {
 	readonly enabledActivityFamilies: ActivityFamily[];
 };
 
+export type AutomaticSyncCondition =
+	| 'person-failure'
+	| 'provider-rate-limit'
+	| 'provider-incompatibility'
+	| 'settings-recovery';
+
+export type AutomaticSyncStop = {
+	readonly kind:
+		| 'provider-policy'
+		| 'provider-rate-limit'
+		| 'provider-incompatibility'
+		| 'settings-recovery'
+		| 'run-failure';
+	readonly reason?:
+		| 'unsupported-platform'
+		| 'settings-not-ready'
+		| 'configuration'
+		| 'internal';
+	readonly skippedCount?: number;
+	readonly unattemptedCount?: number;
+	readonly nextPermittedAt?: string;
+};
+
+export type AutomaticSyncResultStatus = {
+	readonly observedAt: string;
+	readonly triggerSequence: number;
+	readonly trigger: 'startup' | 'periodic';
+	readonly result:
+		| 'updated'
+		| 'partial'
+		| 'unchanged'
+		| 'failed'
+		| 'skipped'
+		| 'busy'
+		| 'empty';
+	readonly updatedCount: number;
+	readonly unchangedCount: number;
+	readonly failedCount: number;
+	readonly skippedCount: number;
+	readonly unattemptedCount?: number;
+	readonly stop?: AutomaticSyncStop;
+	readonly conditions: AutomaticSyncCondition[];
+};
+
+export type AutomaticSyncSettingsV1 = {
+	readonly syncOnStartup: boolean;
+	readonly periodicSyncEnabled: boolean;
+	readonly periodicSyncIntervalMinutes: 30 | 60 | 120 | 240;
+	readonly noticePreference:
+		| 'disabled'
+		| 'failures-and-warnings'
+		| 'updates-and-warnings'
+		| 'all-results';
+	readonly lastAutomaticSync?: AutomaticSyncResultStatus;
+	readonly reportedUnresolvedConditions: AutomaticSyncCondition[];
+};
+
+export type DevRadarSettingsV4 = {
+	readonly schemaVersion: 4;
+	readonly followedPeople: FollowedPersonV1[];
+	readonly githubRequestPolicy?: GitHubRequestPolicyV1;
+	readonly enabledActivityFamilies: ActivityFamily[];
+	readonly automaticSync: AutomaticSyncSettingsV1;
+};
+
 export type FollowedPersonV1 = {
 	readonly username: string;
 	readonly githubAccountId: string;
@@ -93,7 +158,10 @@ export type SchemaV1ValidationCode =
 	| 'duplicate-seen-event-id'
 	| 'invalid-activity-family'
 	| 'duplicate-activity-family'
-	| 'noncanonical-activity-family-order';
+	| 'noncanonical-activity-family-order'
+	| 'invalid-automatic-sync-value'
+	| 'duplicate-automatic-sync-condition'
+	| 'inconsistent-automatic-sync-status';
 
 export type SchemaV1ValidationError = {
 	readonly code: SchemaV1ValidationCode;
@@ -744,6 +812,25 @@ export function createEmptySettingsV3(): DevRadarSettingsV3 {
 	};
 }
 
+export function createDefaultAutomaticSyncSettings(): AutomaticSyncSettingsV1 {
+	return {
+		syncOnStartup: false,
+		periodicSyncEnabled: false,
+		periodicSyncIntervalMinutes: 60,
+		noticePreference: 'failures-and-warnings',
+		reportedUnresolvedConditions: [],
+	};
+}
+
+export function createEmptySettingsV4(): DevRadarSettingsV4 {
+	return {
+		schemaVersion: 4,
+		followedPeople: [],
+		enabledActivityFamilies: [...LEGACY_ACTIVITY_FAMILIES],
+		automaticSync: createDefaultAutomaticSyncSettings(),
+	};
+}
+
 export function createEmptyPersonSyncState(): PersonSyncState {
 	return { seenEvents: [], github: {} };
 }
@@ -770,6 +857,628 @@ export function validatePersistedSettingsV3(
 ): SchemaV1ValidationResult<DevRadarSettingsV3> {
 	const result = validatePersistedSettingsVersion(input, currentInstant, 3);
 	return result as SchemaV1ValidationResult<DevRadarSettingsV3>;
+}
+
+export function validatePersistedSettingsV4(
+	input: unknown,
+	currentInstant: string,
+): SchemaV1ValidationResult<DevRadarSettingsV4> {
+	const current = validatePluginTimestamp(currentInstant, '');
+	if (!current.ok) return current;
+	const view = inspectRecord(
+		input,
+		'',
+		[
+			'schemaVersion',
+			'followedPeople',
+			'githubRequestPolicy',
+			'enabledActivityFamilies',
+			'automaticSync',
+		],
+		[
+			'schemaVersion',
+			'followedPeople',
+			'enabledActivityFamilies',
+			'automaticSync',
+		],
+	);
+	if (!('input' in view)) return { ok: false, error: view };
+	const version = readField(view, 'schemaVersion', '');
+	if (!version.ok) return version;
+	if (version.value !== 4)
+		return failure(
+			typeof version.value === 'number' && version.value > 4
+				? 'unsupported-schema-version'
+				: 'invalid-schema-version',
+			'/schemaVersion',
+			'schema version is invalid',
+		);
+	const automaticValue = readField(view, 'automaticSync', '');
+	if (!automaticValue.ok) return automaticValue;
+	const automaticSync = validateAutomaticSyncSettings(
+		automaticValue.value,
+		'/automaticSync',
+	);
+	if (!automaticSync.ok) return automaticSync;
+
+	const base: Record<string, unknown> = {};
+	for (const field of [
+		'schemaVersion',
+		'followedPeople',
+		'githubRequestPolicy',
+		'enabledActivityFamilies',
+	]) {
+		if (!hasField(view, field)) continue;
+		const value = readField(view, field, '');
+		if (!value.ok) return value;
+		base[field] = value.value;
+	}
+	const validated = validatePersistedSettingsV3(
+		{ ...base, schemaVersion: 3 },
+		currentInstant,
+	);
+	if (!validated.ok) {
+		if (validated.error.path === '/schemaVersion')
+			return failure(
+				'invalid-schema-version',
+				'/schemaVersion',
+				'schema version is invalid',
+			);
+		return validated;
+	}
+	return success({
+		schemaVersion: 4,
+		followedPeople: validated.value.followedPeople,
+		...(validated.value.githubRequestPolicy === undefined
+			? {}
+			: { githubRequestPolicy: validated.value.githubRequestPolicy }),
+		enabledActivityFamilies: validated.value.enabledActivityFamilies,
+		automaticSync: automaticSync.value,
+	});
+}
+
+function validateAutomaticSyncSettings(
+	input: unknown,
+	path: string,
+): SchemaV1ValidationResult<AutomaticSyncSettingsV1> {
+	const view = inspectRecord(
+		input,
+		path,
+		[
+			'syncOnStartup',
+			'periodicSyncEnabled',
+			'periodicSyncIntervalMinutes',
+			'noticePreference',
+			'lastAutomaticSync',
+			'reportedUnresolvedConditions',
+		],
+		[
+			'syncOnStartup',
+			'periodicSyncEnabled',
+			'periodicSyncIntervalMinutes',
+			'noticePreference',
+			'reportedUnresolvedConditions',
+		],
+	);
+	if (!('input' in view)) return { ok: false, error: view };
+	const syncOnStartup = readBoolean(view, 'syncOnStartup', path);
+	if (!syncOnStartup.ok) return syncOnStartup;
+	const periodicSyncEnabled = readBoolean(view, 'periodicSyncEnabled', path);
+	if (!periodicSyncEnabled.ok) return periodicSyncEnabled;
+	const interval = readField(view, 'periodicSyncIntervalMinutes', path);
+	if (!interval.ok) return interval;
+	if (![30, 60, 120, 240].includes(interval.value as number))
+		return failure(
+			'invalid-automatic-sync-value',
+			fieldPath(path, 'periodicSyncIntervalMinutes'),
+			'periodic sync interval is invalid',
+		);
+	const noticePreference = readEnum(view, 'noticePreference', path, [
+		'disabled',
+		'failures-and-warnings',
+		'updates-and-warnings',
+		'all-results',
+	]);
+	if (!noticePreference.ok) return noticePreference;
+	const reportedValue = readField(view, 'reportedUnresolvedConditions', path);
+	if (!reportedValue.ok) return reportedValue;
+	const reported = validateConditions(
+		reportedValue.value,
+		fieldPath(path, 'reportedUnresolvedConditions'),
+	);
+	if (!reported.ok) return reported;
+	let lastAutomaticSync: AutomaticSyncResultStatus | undefined;
+	if (hasField(view, 'lastAutomaticSync')) {
+		const statusValue = readField(view, 'lastAutomaticSync', path);
+		if (!statusValue.ok) return statusValue;
+		const status = validateAutomaticSyncStatus(
+			statusValue.value,
+			fieldPath(path, 'lastAutomaticSync'),
+		);
+		if (!status.ok) return status;
+		lastAutomaticSync = status.value;
+	}
+	return success({
+		syncOnStartup: syncOnStartup.value,
+		periodicSyncEnabled: periodicSyncEnabled.value,
+		periodicSyncIntervalMinutes: interval.value as 30 | 60 | 120 | 240,
+		noticePreference: noticePreference.value,
+		...(lastAutomaticSync === undefined ? {} : { lastAutomaticSync }),
+		reportedUnresolvedConditions: reported.value,
+	});
+}
+
+function validateAutomaticSyncStatus(
+	input: unknown,
+	path: string,
+): SchemaV1ValidationResult<AutomaticSyncResultStatus> {
+	const fields = [
+		'observedAt',
+		'triggerSequence',
+		'trigger',
+		'result',
+		'updatedCount',
+		'unchangedCount',
+		'failedCount',
+		'skippedCount',
+		'unattemptedCount',
+		'stop',
+		'conditions',
+	];
+	const view = inspectRecord(input, path, fields, [
+		'observedAt',
+		'triggerSequence',
+		'trigger',
+		'result',
+		'updatedCount',
+		'unchangedCount',
+		'failedCount',
+		'skippedCount',
+		'conditions',
+	]);
+	if (!('input' in view)) return { ok: false, error: view };
+	const observed = readField(view, 'observedAt', path);
+	if (!observed.ok) return observed;
+	const timestamp = validatePluginTimestamp(
+		observed.value,
+		fieldPath(path, 'observedAt'),
+	);
+	if (!timestamp.ok) return timestamp;
+	const sequence = readSafeInteger(view, 'triggerSequence', path);
+	if (!sequence.ok) return sequence;
+	const trigger = readEnum(view, 'trigger', path, ['startup', 'periodic']);
+	if (!trigger.ok) return trigger;
+	const result = readEnum(view, 'result', path, [
+		'updated',
+		'partial',
+		'unchanged',
+		'failed',
+		'skipped',
+		'busy',
+		'empty',
+	]);
+	if (!result.ok) return result;
+	const updatedCount = readSafeInteger(view, 'updatedCount', path);
+	if (!updatedCount.ok) return updatedCount;
+	const unchangedCount = readSafeInteger(view, 'unchangedCount', path);
+	if (!unchangedCount.ok) return unchangedCount;
+	const failedCount = readSafeInteger(view, 'failedCount', path);
+	if (!failedCount.ok) return failedCount;
+	const skippedCount = readSafeInteger(view, 'skippedCount', path);
+	if (!skippedCount.ok) return skippedCount;
+	let unattemptedCount: number | undefined;
+	if (hasField(view, 'unattemptedCount')) {
+		const count = readSafeInteger(view, 'unattemptedCount', path);
+		if (!count.ok) return count;
+		unattemptedCount = count.value;
+	}
+	let stop: AutomaticSyncStop | undefined;
+	if (hasField(view, 'stop')) {
+		const stopValue = readField(view, 'stop', path);
+		if (!stopValue.ok) return stopValue;
+		const validatedStop = validateAutomaticSyncStop(
+			stopValue.value,
+			fieldPath(path, 'stop'),
+		);
+		if (!validatedStop.ok) return validatedStop;
+		stop = validatedStop.value;
+	}
+	const conditionsValue = readField(view, 'conditions', path);
+	if (!conditionsValue.ok) return conditionsValue;
+	const conditions = validateConditions(
+		conditionsValue.value,
+		fieldPath(path, 'conditions'),
+	);
+	if (!conditions.ok) return conditions;
+	const invalid = validateStatusConsistency(
+		{
+			result: result.value,
+			updatedCount: updatedCount.value,
+			unchangedCount: unchangedCount.value,
+			failedCount: failedCount.value,
+			skippedCount: skippedCount.value,
+			unattemptedCount,
+			stop,
+			conditions: conditions.value,
+		},
+		path,
+	);
+	if (invalid) return { ok: false, error: invalid };
+	return success({
+		observedAt: timestamp.value,
+		triggerSequence: sequence.value,
+		trigger: trigger.value,
+		result: result.value,
+		updatedCount: updatedCount.value,
+		unchangedCount: unchangedCount.value,
+		failedCount: failedCount.value,
+		skippedCount: skippedCount.value,
+		...(unattemptedCount === undefined ? {} : { unattemptedCount }),
+		...(stop === undefined ? {} : { stop }),
+		conditions: conditions.value,
+	});
+}
+
+function validateAutomaticSyncStop(
+	input: unknown,
+	path: string,
+): SchemaV1ValidationResult<AutomaticSyncStop> {
+	const view = inspectRecord(
+		input,
+		path,
+		[
+			'kind',
+			'reason',
+			'skippedCount',
+			'unattemptedCount',
+			'nextPermittedAt',
+		],
+		['kind'],
+	);
+	if (!('input' in view)) return { ok: false, error: view };
+	const kind = readEnum(view, 'kind', path, [
+		'provider-policy',
+		'provider-rate-limit',
+		'provider-incompatibility',
+		'settings-recovery',
+		'run-failure',
+	]);
+	if (!kind.ok) return kind;
+	let reason: AutomaticSyncStop['reason'];
+	if (hasField(view, 'reason')) {
+		const value = readEnum(view, 'reason', path, [
+			'unsupported-platform',
+			'settings-not-ready',
+			'configuration',
+			'internal',
+		]);
+		if (!value.ok) return value;
+		reason = value.value;
+	}
+	let skippedCount: number | undefined;
+	if (hasField(view, 'skippedCount')) {
+		const value = readSafeInteger(view, 'skippedCount', path);
+		if (!value.ok) return value;
+		skippedCount = value.value;
+	}
+	let unattemptedCount: number | undefined;
+	if (hasField(view, 'unattemptedCount')) {
+		const value = readSafeInteger(view, 'unattemptedCount', path);
+		if (!value.ok) return value;
+		unattemptedCount = value.value;
+	}
+	let nextPermittedAt: string | undefined;
+	if (hasField(view, 'nextPermittedAt')) {
+		const value = readField(view, 'nextPermittedAt', path);
+		if (!value.ok) return value;
+		const timestamp = validatePluginTimestamp(
+			value.value,
+			fieldPath(path, 'nextPermittedAt'),
+		);
+		if (!timestamp.ok) return timestamp;
+		nextPermittedAt = timestamp.value;
+	}
+	return success({
+		kind: kind.value,
+		...(reason === undefined ? {} : { reason }),
+		...(skippedCount === undefined ? {} : { skippedCount }),
+		...(unattemptedCount === undefined ? {} : { unattemptedCount }),
+		...(nextPermittedAt === undefined ? {} : { nextPermittedAt }),
+	});
+}
+
+function validateStatusConsistency(
+	status: Pick<
+		AutomaticSyncResultStatus,
+		| 'result'
+		| 'updatedCount'
+		| 'unchangedCount'
+		| 'failedCount'
+		| 'skippedCount'
+		| 'unattemptedCount'
+		| 'stop'
+		| 'conditions'
+	>,
+	path: string,
+): SchemaV1ValidationError | undefined {
+	const bad = () =>
+		error(
+			'inconsistent-automatic-sync-status',
+			path,
+			'automatic sync status fields are inconsistent',
+		);
+	const {
+		result,
+		updatedCount,
+		unchangedCount,
+		failedCount,
+		skippedCount,
+		unattemptedCount,
+		stop,
+		conditions,
+	} = status;
+	const successCount = updatedCount + unchangedCount;
+	const countedPeople =
+		successCount + failedCount + skippedCount + (unattemptedCount ?? 0);
+	if (
+		![updatedCount, unchangedCount, failedCount, skippedCount].every(
+			Number.isSafeInteger,
+		)
+	)
+		return bad();
+	if (
+		!Number.isSafeInteger(successCount) ||
+		!Number.isSafeInteger(countedPeople)
+	)
+		return bad();
+	if (result === 'busy' || result === 'empty')
+		return updatedCount === 0 &&
+			unchangedCount === 0 &&
+			failedCount === 0 &&
+			skippedCount === 0 &&
+			unattemptedCount === undefined &&
+			stop === undefined &&
+			conditions.length === 0
+			? undefined
+			: bad();
+	if (
+		stop?.kind === 'provider-rate-limit' &&
+		!conditions.includes('provider-rate-limit')
+	)
+		return bad();
+	if (
+		stop?.kind === 'provider-incompatibility' &&
+		!conditions.includes('provider-incompatibility')
+	)
+		return bad();
+	if (
+		stop?.kind === 'settings-recovery' &&
+		!conditions.includes('settings-recovery')
+	)
+		return bad();
+	if (
+		conditions.includes('provider-rate-limit') &&
+		stop?.kind === 'provider-incompatibility'
+	)
+		return bad();
+	if (
+		stop?.kind === 'provider-policy' ||
+		stop?.kind === 'provider-rate-limit' ||
+		stop?.kind === 'provider-incompatibility'
+	) {
+		if (
+			stop.skippedCount === undefined ||
+			stop.reason !== undefined ||
+			stop.unattemptedCount !== undefined ||
+			unattemptedCount !== undefined ||
+			stop.skippedCount > skippedCount
+		)
+			return bad();
+	} else if (stop?.skippedCount !== undefined) return bad();
+	if (stop?.kind === 'settings-recovery') {
+		if (
+			stop.reason !== undefined ||
+			stop.unattemptedCount === undefined ||
+			unattemptedCount !== stop.unattemptedCount
+		)
+			return bad();
+	}
+	if (stop?.kind === 'run-failure') {
+		if (stop.reason === undefined) return bad();
+		if (unattemptedCount === undefined) {
+			if (stop.unattemptedCount !== undefined) return bad();
+		} else if (stop.unattemptedCount !== unattemptedCount) return bad();
+	}
+	if (
+		stop?.nextPermittedAt !== undefined &&
+		stop.kind !== 'provider-policy' &&
+		stop.kind !== 'provider-rate-limit'
+	)
+		return bad();
+	if (
+		unattemptedCount !== undefined &&
+		stop === undefined &&
+		unattemptedCount !== 0
+	)
+		return bad();
+	const providerStop =
+		stop?.kind === 'provider-policy' ||
+		stop?.kind === 'provider-rate-limit' ||
+		stop?.kind === 'provider-incompatibility';
+	if (
+		!providerStop &&
+		(result === 'updated' ||
+			result === 'unchanged' ||
+			result === 'partial' ||
+			(result === 'failed' &&
+				(failedCount > 0 || stop?.kind === 'settings-recovery'))) &&
+		unattemptedCount === undefined
+	)
+		return bad();
+	if (
+		result === 'updated' &&
+		(updatedCount === 0 ||
+			failedCount > 0 ||
+			stop?.kind === 'settings-recovery' ||
+			stop?.kind === 'run-failure')
+	)
+		return bad();
+	if (
+		result === 'unchanged' &&
+		(unchangedCount === 0 ||
+			updatedCount > 0 ||
+			failedCount > 0 ||
+			stop?.kind === 'settings-recovery' ||
+			stop?.kind === 'run-failure')
+	)
+		return bad();
+	if (
+		result === 'partial' &&
+		(successCount === 0 ||
+			(failedCount === 0 &&
+				stop?.kind !== 'settings-recovery' &&
+				stop?.kind !== 'run-failure'))
+	)
+		return bad();
+	if (
+		result === 'failed' &&
+		(successCount > 0 ||
+			(failedCount === 0 &&
+				stop?.kind !== 'settings-recovery' &&
+				stop?.kind !== 'run-failure'))
+	)
+		return bad();
+	if (
+		result === 'skipped' &&
+		(successCount > 0 ||
+			failedCount > 0 ||
+			stop === undefined ||
+			![
+				'provider-policy',
+				'provider-rate-limit',
+				'provider-incompatibility',
+			].includes(stop.kind))
+	)
+		return bad();
+	if (
+		result !== 'failed' &&
+		result !== 'partial' &&
+		stop?.kind === 'run-failure'
+	)
+		return bad();
+	if (
+		result === 'failed' &&
+		stop?.kind === 'run-failure' &&
+		unattemptedCount === undefined &&
+		(updatedCount > 0 ||
+			unchangedCount > 0 ||
+			failedCount > 0 ||
+			skippedCount > 0)
+	)
+		return bad();
+	if (
+		result === 'failed' &&
+		stop?.kind === 'run-failure' &&
+		updatedCount === 0 &&
+		unchangedCount === 0 &&
+		failedCount === 0 &&
+		skippedCount === 0 &&
+		unattemptedCount !== undefined
+	)
+		return bad();
+	return undefined;
+}
+
+function validateConditions(
+	input: unknown,
+	path: string,
+): SchemaV1ValidationResult<AutomaticSyncCondition[]> {
+	const array = inspectArray(input, path);
+	if (!('input' in array)) return { ok: false, error: array };
+	if (array.length > 4)
+		return failure(
+			'invalid-automatic-sync-value',
+			path,
+			'condition list is too large',
+		);
+	const valid = [
+		'person-failure',
+		'provider-rate-limit',
+		'provider-incompatibility',
+		'settings-recovery',
+	];
+	const seen = new Set<string>();
+	const conditions: AutomaticSyncCondition[] = [];
+	for (let index = 0; index < array.length; index += 1) {
+		const value = readArrayItem(array, index, path);
+		if (!value.ok) return value;
+		if (typeof value.value !== 'string' || !valid.includes(value.value))
+			return failure(
+				'invalid-automatic-sync-value',
+				indexPath(path, index),
+				'condition is invalid',
+			);
+		if (seen.has(value.value))
+			return failure(
+				'duplicate-automatic-sync-condition',
+				indexPath(path, index),
+				'condition is duplicated',
+			);
+		seen.add(value.value);
+		conditions.push(value.value as AutomaticSyncCondition);
+	}
+	return success(conditions);
+}
+
+function readBoolean(
+	view: RecordView,
+	field: string,
+	path: string,
+): SchemaV1ValidationResult<boolean> {
+	const value = readField(view, field, path);
+	if (!value.ok) return value;
+	return typeof value.value === 'boolean'
+		? success(value.value)
+		: failure(
+				'invalid-automatic-sync-value',
+				fieldPath(path, field),
+				'value must be boolean',
+			);
+}
+
+function readSafeInteger(
+	view: RecordView,
+	field: string,
+	path: string,
+): SchemaV1ValidationResult<number> {
+	const value = readField(view, field, path);
+	if (!value.ok) return value;
+	return typeof value.value === 'number' &&
+		Number.isSafeInteger(value.value) &&
+		value.value >= 0
+		? success(value.value)
+		: failure(
+				'invalid-automatic-sync-value',
+				fieldPath(path, field),
+				'count or sequence must be a non-negative safe integer',
+			);
+}
+
+function readEnum<T extends string>(
+	view: RecordView,
+	field: string,
+	path: string,
+	values: readonly T[],
+): SchemaV1ValidationResult<T> {
+	const value = readField(view, field, path);
+	if (!value.ok) return value;
+	return typeof value.value === 'string' && values.includes(value.value as T)
+		? success(value.value as T)
+		: failure(
+				'invalid-automatic-sync-value',
+				fieldPath(path, field),
+				'value is invalid',
+			);
 }
 
 export function canonicalizeEnabledActivityFamilies(
@@ -858,11 +1567,29 @@ export function migrateSettingsV2ToV3(
 	};
 }
 
+export function migrateSettingsV3ToV4(
+	input: DevRadarSettingsV3,
+): DevRadarSettingsV4 {
+	return {
+		schemaVersion: 4,
+		followedPeople: cloneFollowedPeople(input.followedPeople),
+		...(cloneGithubRequestPolicy(input.githubRequestPolicy) === undefined
+			? {}
+			: {
+					githubRequestPolicy: cloneGithubRequestPolicy(
+						input.githubRequestPolicy,
+					),
+				}),
+		enabledActivityFamilies: [...input.enabledActivityFamilies],
+		automaticSync: createDefaultAutomaticSyncSettings(),
+	};
+}
+
 export type PersistedSettingsParseResult =
 	| {
 			readonly ok: true;
 			readonly value: {
-				readonly settings: DevRadarSettingsV3;
+				readonly settings: DevRadarSettingsV4;
 				readonly needsMigration: boolean;
 			};
 	  }
@@ -875,12 +1602,12 @@ export function parsePersistedSettings(
 	if (input === undefined)
 		return {
 			ok: true,
-			value: { settings: createEmptySettingsV3(), needsMigration: false },
+			value: { settings: createEmptySettingsV4(), needsMigration: false },
 		};
 	if (isEmptyPlainRecord(input))
 		return {
 			ok: true,
-			value: { settings: createEmptySettingsV3(), needsMigration: true },
+			value: { settings: createEmptySettingsV4(), needsMigration: true },
 		};
 
 	const schemaVersion = readSchemaVersion(input);
@@ -891,7 +1618,9 @@ export function parsePersistedSettings(
 			? {
 					ok: true,
 					value: {
-						settings: migrateSettingsV1ToV3(result.value),
+						settings: migrateSettingsV3ToV4(
+							migrateSettingsV1ToV3(result.value),
+						),
 						needsMigration: true,
 					},
 				}
@@ -903,7 +1632,9 @@ export function parsePersistedSettings(
 			? {
 					ok: true,
 					value: {
-						settings: migrateSettingsV2ToV3(result.value),
+						settings: migrateSettingsV3ToV4(
+							migrateSettingsV2ToV3(result.value),
+						),
 						needsMigration: true,
 					},
 				}
@@ -914,16 +1645,28 @@ export function parsePersistedSettings(
 		return result.ok
 			? {
 					ok: true,
+					value: {
+						settings: migrateSettingsV3ToV4(result.value),
+						needsMigration: true,
+					},
+				}
+			: result;
+	}
+	if (schemaVersion.value === 4) {
+		const result = validatePersistedSettingsV4(input, currentInstant);
+		return result.ok
+			? {
+					ok: true,
 					value: { settings: result.value, needsMigration: false },
 				}
 			: result;
 	}
 	return failure(
-		schemaVersion.value > 3
+		schemaVersion.value > 4
 			? 'unsupported-schema-version'
 			: 'invalid-schema-version',
 		'/schemaVersion',
-		schemaVersion.value > 3
+		schemaVersion.value > 4
 			? 'schema version is unsupported'
 			: 'schema version is invalid',
 	);

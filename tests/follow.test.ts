@@ -10,10 +10,11 @@ import type {
 } from '../src/application/github-identity';
 import type { NotePreparationResult } from '../src/application/note-persistence';
 import type {
-	DevRadarSettingsV3,
+	DevRadarSettingsV4,
 	FollowedPersonV1,
 	PersonSyncState,
 } from '../src/domain/settings';
+import { createDefaultAutomaticSyncSettings } from '../src/domain/settings';
 import { ACTIVITY_FAMILIES } from '../src/domain/activity';
 
 import {
@@ -54,11 +55,12 @@ function person(
 
 function settings(
 	followedPeople: FollowedPersonV1[] = [person()],
-): DevRadarSettingsV3 {
+): DevRadarSettingsV4 {
 	return {
-		schemaVersion: 3,
+		schemaVersion: 4,
 		followedPeople,
 		enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+		automaticSync: createDefaultAutomaticSyncSettings(),
 		githubRequestPolicy: {
 			rateLimitNotBefore: '2026-08-27T00:00:00.000Z',
 		},
@@ -102,8 +104,8 @@ function identityFailure(
 }
 
 function fakeSettings(
-	initial: DevRadarSettingsV3,
-	save: (candidate: DevRadarSettingsV3) => SettingsSaveResult = (
+	initial: DevRadarSettingsV4,
+	save: (candidate: DevRadarSettingsV4) => SettingsSaveResult = (
 		candidate,
 	) => ({
 		kind: 'saved',
@@ -111,8 +113,8 @@ function fakeSettings(
 	}),
 ) {
 	let state: SettingsRuntimeState = { kind: 'ready', settings: initial };
-	const savedCandidates: DevRadarSettingsV3[] = [];
-	const saveCandidate = vi.fn(async (candidate: DevRadarSettingsV3) => {
+	const savedCandidates: DevRadarSettingsV4[] = [];
+	const saveCandidate = vi.fn(async (candidate: DevRadarSettingsV4) => {
 		savedCandidates.push(candidate);
 		const result = save(candidate);
 		state =
@@ -173,11 +175,11 @@ function fakeGitHub(result: GitHubIdentityResult) {
 }
 
 function followApp(
-	initial: DevRadarSettingsV3,
+	initial: DevRadarSettingsV4,
 	result: GitHubIdentityResult,
 	options: {
 		notes?: ReturnType<typeof fakeNotes>;
-		save?: (candidate: DevRadarSettingsV3) => SettingsSaveResult;
+		save?: (candidate: DevRadarSettingsV4) => SettingsSaveResult;
 		mutationGuard?: ApplicationMutationGuard;
 	} = {},
 ) {
@@ -197,7 +199,16 @@ function followApp(
 
 describe('FollowApplication', () => {
 	it('persists a complete candidate and activates only after saving', async () => {
-		const initial = settings();
+		const base = settings();
+		const initial = {
+			...base,
+			automaticSync: {
+				...base.automaticSync,
+				syncOnStartup: true,
+				periodicSyncIntervalMinutes: 240 as const,
+				reportedUnresolvedConditions: ['person-failure' as const],
+			},
+		};
 		const view = followApp(
 			initial,
 			identitySuccess({ rateLimitNotBefore: OBSERVED_BOUNDARY }),
@@ -219,6 +230,7 @@ describe('FollowApplication', () => {
 			rateLimitNotBefore: OBSERVED_BOUNDARY,
 		});
 		expect(candidate?.followedPeople).toHaveLength(2);
+		expect(candidate?.automaticSync).toEqual(initial.automaticSync);
 		expect(candidate?.followedPeople.at(-1)?.trackingStart).toEqual({
 			mode: 'from-now',
 			at: NOW,
@@ -252,7 +264,7 @@ describe('FollowApplication', () => {
 			},
 			save: async (value) => ({
 				kind: 'saved',
-				settings: value as DevRadarSettingsV3,
+				settings: value as DevRadarSettingsV4,
 			}),
 		};
 		const guard = createApplicationMutationGuard();
@@ -449,7 +461,7 @@ describe('FollowApplication', () => {
 		const guard = createApplicationMutationGuard();
 		let loadCount = 0;
 		let saveCount = 0;
-		const savedCandidates: DevRadarSettingsV3[] = [];
+		const savedCandidates: DevRadarSettingsV4[] = [];
 		const persistence: SettingsPersistence = {
 			load: async () => {
 				loadCount += 1;
@@ -461,11 +473,11 @@ describe('FollowApplication', () => {
 			},
 			save: async (candidate) => {
 				saveCount += 1;
-				savedCandidates.push(candidate as DevRadarSettingsV3);
+				savedCandidates.push(candidate as DevRadarSettingsV4);
 				if (saveCount === 1) return { kind: 'write-failure' };
 				return {
 					kind: 'saved',
-					settings: candidate as DevRadarSettingsV3,
+					settings: candidate as DevRadarSettingsV4,
 				};
 			},
 		};

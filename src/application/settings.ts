@@ -1,6 +1,7 @@
 import {
-	createEmptySettingsV3,
-	type DevRadarSettingsV3,
+	createEmptySettingsV4,
+	type AutomaticSyncSettingsV1,
+	type DevRadarSettingsV4,
 	type SchemaV1ValidationError,
 } from '../domain/settings';
 import type { ActivityFamily } from '../domain/activity';
@@ -23,7 +24,7 @@ export type SettingsRecoveryDiagnostic =
 export type SettingsLoadResult =
 	| {
 			readonly kind: 'loaded';
-			readonly settings: DevRadarSettingsV3;
+			readonly settings: DevRadarSettingsV4;
 			readonly needsMigration: boolean;
 	  }
 	| {
@@ -32,7 +33,7 @@ export type SettingsLoadResult =
 	  };
 
 export type SettingsSaveResult =
-	| { readonly kind: 'saved'; readonly settings: DevRadarSettingsV3 }
+	| { readonly kind: 'saved'; readonly settings: DevRadarSettingsV4 }
 	| {
 			readonly kind: 'candidate-validation-failure';
 			readonly error: SchemaV1ValidationError;
@@ -46,7 +47,7 @@ export type SettingsPersistence = {
 };
 
 export type SettingsRuntimeState =
-	| { readonly kind: 'ready'; readonly settings: DevRadarSettingsV3 }
+	| { readonly kind: 'ready'; readonly settings: DevRadarSettingsV4 }
 	| {
 			readonly kind: 'recovery';
 			readonly diagnostic: SettingsRecoveryDiagnostic;
@@ -60,14 +61,27 @@ export type SettingsApplicationHost = {
 };
 
 export type SettingsAuthority = SettingsApplicationHost & {
-	saveCandidate(candidate: DevRadarSettingsV3): Promise<SettingsSaveResult>;
+	saveCandidate(candidate: DevRadarSettingsV4): Promise<SettingsSaveResult>;
 	saveCandidateWithinMutation(
-		candidate: DevRadarSettingsV3,
+		candidate: DevRadarSettingsV4,
 	): Promise<SettingsSaveResult>;
 	saveActivityFamilies(
 		families: readonly ActivityFamily[],
 	): Promise<SettingsSaveResult>;
+	saveAutomaticPreferences(
+		change: AutomaticSyncPreferenceChange,
+	): Promise<SettingsSaveResult>;
 };
+
+export type AutomaticSyncPreferenceChange = Partial<
+	Pick<
+		AutomaticSyncSettingsV1,
+		| 'syncOnStartup'
+		| 'periodicSyncEnabled'
+		| 'periodicSyncIntervalMinutes'
+		| 'noticePreference'
+	>
+>;
 
 export function isResettableSettingsDiagnostic(
 	diagnostic: SettingsRecoveryDiagnostic,
@@ -104,7 +118,7 @@ export class SettingsApplication implements SettingsAuthority {
 	}
 
 	async saveCandidate(
-		candidate: DevRadarSettingsV3,
+		candidate: DevRadarSettingsV4,
 	): Promise<SettingsSaveResult> {
 		return this.mutationGuard.run(() =>
 			this.saveCandidateWithinMutation(candidate),
@@ -112,7 +126,7 @@ export class SettingsApplication implements SettingsAuthority {
 	}
 
 	async saveCandidateWithinMutation(
-		candidate: DevRadarSettingsV3,
+		candidate: DevRadarSettingsV4,
 	): Promise<SettingsSaveResult> {
 		if (!this.persistence) return { kind: 'internal-failure' };
 		try {
@@ -132,9 +146,33 @@ export class SettingsApplication implements SettingsAuthority {
 		return this.mutationGuard.run(() => {
 			if (this.settingsState.kind !== 'ready')
 				return Promise.resolve({ kind: 'internal-failure' as const });
-			const candidate: DevRadarSettingsV3 = {
+			const candidate: DevRadarSettingsV4 = {
 				...this.settingsState.settings,
 				enabledActivityFamilies: [...families],
+			};
+			return this.saveCandidateWithinMutation(candidate);
+		});
+	}
+
+	async saveAutomaticPreferences(
+		change: AutomaticSyncPreferenceChange,
+	): Promise<SettingsSaveResult> {
+		return this.mutationGuard.run(() => {
+			if (this.settingsState.kind !== 'ready')
+				return Promise.resolve({ kind: 'internal-failure' as const });
+			const current = this.settingsState.settings.automaticSync;
+			const noticeChanged =
+				change.noticePreference !== undefined &&
+				change.noticePreference !== current.noticePreference;
+			const candidate: DevRadarSettingsV4 = {
+				...this.settingsState.settings,
+				automaticSync: {
+					...current,
+					...change,
+					...(noticeChanged
+						? { reportedUnresolvedConditions: [] }
+						: {}),
+				},
 			};
 			return this.saveCandidateWithinMutation(candidate);
 		});
@@ -164,7 +202,7 @@ export class SettingsApplication implements SettingsAuthority {
 
 		await this.runRecoveryAction(() =>
 			this.mutationGuard.run(async () => {
-				const result = await persistence.save(createEmptySettingsV3());
+				const result = await persistence.save(createEmptySettingsV4());
 				this.settingsState = toRuntimeStateFromSave(result);
 			}),
 		);

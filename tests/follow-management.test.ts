@@ -4,11 +4,12 @@ import { SyncAllApplication } from '../src/application/sync-all';
 import { SyncOneApplication } from '../src/application/sync-one';
 import { createApplicationMutationGuard } from '../src/application/mutation-guard';
 import type {
-	DevRadarSettingsV3,
+	DevRadarSettingsV4,
 	FollowedPersonV1,
 } from '../src/domain/settings';
+import { createDefaultAutomaticSyncSettings } from '../src/domain/settings';
 import { ACTIVITY_FAMILIES, createIssueActivity } from '../src/domain/activity';
-import { validatePersistedSettingsV3 } from '../src/domain/settings';
+import { validatePersistedSettingsV4 } from '../src/domain/settings';
 import type {
 	SettingsRuntimeState,
 	SettingsSaveResult,
@@ -40,11 +41,12 @@ function person(username: string, githubAccountId: string): FollowedPersonV1 {
 	};
 }
 
-function settings(): DevRadarSettingsV3 {
+function settings(): DevRadarSettingsV4 {
 	return {
-		schemaVersion: 3,
+		schemaVersion: 4,
 		followedPeople: [person('octocat', '42'), person('hubot', '7')],
 		enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+		automaticSync: createDefaultAutomaticSyncSettings(),
 		githubRequestPolicy: { rateLimitNotBefore: '2026-08-25T00:00:00.000Z' },
 	};
 }
@@ -53,7 +55,7 @@ function harness(
 	initial = settings(),
 	options: {
 		confirm?: (message: string) => boolean;
-		save?: (candidate: DevRadarSettingsV3) => Promise<SettingsSaveResult>;
+		save?: (candidate: DevRadarSettingsV4) => Promise<SettingsSaveResult>;
 		notePreparation?: NotePreparationResult | 'throw';
 		guard?: ReturnType<typeof createApplicationMutationGuard>;
 		now?: () => string;
@@ -61,7 +63,7 @@ function harness(
 ) {
 	let state: SettingsRuntimeState = { kind: 'ready', settings: initial };
 	let persisted = initial;
-	const saved: DevRadarSettingsV3[] = [];
+	const saved: DevRadarSettingsV4[] = [];
 	const noteContents = new Map(
 		initial.followedPeople.map((person) => [
 			person.notePath,
@@ -73,7 +75,7 @@ function harness(
 		identity: PersonIdentity;
 		transform: AssociationTransform;
 	}[] = [];
-	const save = vi.fn(async (candidate: DevRadarSettingsV3) => {
+	const save = vi.fn(async (candidate: DevRadarSettingsV4) => {
 		saved.push(candidate);
 		const result = options.save
 			? await options.save(candidate)
@@ -251,7 +253,7 @@ describe('FollowManagementApplication.unfollow', () => {
 		const current = view.getState();
 		if (current.kind !== 'ready')
 			throw new Error('expected ready settings');
-		const validation = validatePersistedSettingsV3(
+		const validation = validatePersistedSettingsV4(
 			current.settings,
 			'2026-08-28T00:00:00.000Z',
 		);

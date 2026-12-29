@@ -13,9 +13,9 @@ import {
 } from '../domain/person-note';
 import {
 	validateCanonicalPluginTimestamp,
-	validatePersistedSettingsV3,
+	validatePersistedSettingsV4,
 	type CanonicalPluginTimestamp,
-	type DevRadarSettingsV3,
+	type DevRadarSettingsV4,
 	type FollowedPersonV1,
 } from '../domain/settings';
 import { isCanonicalPositiveDecimalString } from '../domain/primitives';
@@ -86,7 +86,7 @@ type SyncOneEvents = {
 	readonly retrieveEvents: (input: {
 		readonly username: string;
 		readonly githubAccountId: string;
-		readonly globalPolicy?: DevRadarSettingsV3['githubRequestPolicy'];
+		readonly globalPolicy?: DevRadarSettingsV4['githubRequestPolicy'];
 		readonly pollNotBefore?: string;
 	}) => Promise<SyncOneProviderResult>;
 };
@@ -107,7 +107,7 @@ type ValidPolicy = {
 	readonly pollNotBefore?: CanonicalPluginTimestamp;
 };
 type AttemptContext = {
-	readonly settings: DevRadarSettingsV3;
+	readonly settings: DevRadarSettingsV4;
 	readonly person: FollowedPersonV1;
 	readonly attemptAt: CanonicalPluginTimestamp;
 	readonly policy: ValidPolicy;
@@ -157,7 +157,7 @@ export class SyncPersonExecutor {
 		const selectionState = resolveSelection(runtime.settings, selection);
 		if (selectionState === 'invalid-selection')
 			return failed('invalid-selection');
-		const settings = validatePersistedSettingsV3(
+		const settings = validatePersistedSettingsV4(
 			runtime.settings,
 			attemptAt,
 		);
@@ -481,7 +481,7 @@ export class SyncPersonExecutor {
 	}
 
 	private async saveSuccessfulCandidate(
-		candidate: DevRadarSettingsV3,
+		candidate: DevRadarSettingsV4,
 		result: 'updated' | 'unchanged' | 'failed',
 		evidence: ExecutionEvidence,
 		reason?: SyncOneFailureReason,
@@ -510,7 +510,7 @@ export class SyncPersonExecutor {
 }
 
 function resolvePerson(
-	settings: DevRadarSettingsV3,
+	settings: DevRadarSettingsV4,
 	selection: SyncOneSelection,
 ): FollowedPersonV1 | undefined {
 	if (
@@ -527,7 +527,7 @@ function resolvePerson(
 }
 
 function resolveSelection(
-	settings: DevRadarSettingsV3,
+	settings: DevRadarSettingsV4,
 	selection: SyncOneSelection,
 ): 'invalid-selection' | 'defer' {
 	if (
@@ -554,7 +554,7 @@ function resolveSelection(
 }
 
 function isBlockedByPolicy(
-	settings: DevRadarSettingsV3,
+	settings: DevRadarSettingsV4,
 	person: FollowedPersonV1,
 	now: string,
 ): boolean {
@@ -570,7 +570,7 @@ function isBlockedByPolicy(
 
 function isApprovedPolicySkip(
 	provider: Extract<SyncOneProviderResult, { readonly kind: 'no-request' }>,
-	settings: DevRadarSettingsV3,
+	settings: DevRadarSettingsV4,
 	person: FollowedPersonV1,
 ): boolean {
 	const returned = provider.notBefore;
@@ -590,7 +590,7 @@ function isApprovedPolicySkip(
 
 function filterEligibleActivities(
 	activities: readonly Activity[],
-	settings: DevRadarSettingsV3,
+	settings: DevRadarSettingsV4,
 	person: FollowedPersonV1,
 ):
 	| { readonly ok: true; readonly value: readonly Activity[] }
@@ -663,12 +663,12 @@ function validatePolicy(
 }
 
 function updateSettings(
-	settings: DevRadarSettingsV3,
+	settings: DevRadarSettingsV4,
 	githubAccountId: string,
 	syncState: FollowedPersonV1['syncState'],
 	policy: ValidPolicy,
-): DevRadarSettingsV3 {
-	const updated: DevRadarSettingsV3 = {
+): DevRadarSettingsV4 {
+	const updated: DevRadarSettingsV4 = {
 		...settings,
 		followedPeople: settings.followedPeople.map((person) =>
 			person.githubAccountId === githubAccountId
