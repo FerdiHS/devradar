@@ -498,6 +498,60 @@ describe('schema-v4 automatic settings validation', () => {
 		).toMatchObject({ ok: true });
 	});
 
+	it('requires a failure count for provider incompatibility but not rate-limit evidence', () => {
+		const status = {
+			observedAt: NOW,
+			triggerSequence: 1,
+			trigger: 'periodic',
+			result: 'updated',
+			updatedCount: 1,
+			unchangedCount: 0,
+			failedCount: 0,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			stop: {
+				kind: 'provider-incompatibility',
+				skippedCount: 0,
+			},
+			conditions: ['provider-incompatibility'],
+		};
+		for (const inconsistent of [
+			status,
+			{
+				...status,
+				result: 'skipped',
+				updatedCount: 0,
+				skippedCount: 1,
+				stop: {
+					kind: 'provider-incompatibility',
+					skippedCount: 1,
+				},
+			},
+		])
+			expect(
+				validatePersistedSettingsV4(
+					validSettingsV4({ lastAutomaticSync: inconsistent }),
+					NOW,
+				),
+			).toMatchObject({ ok: false });
+
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						...status,
+						stop: {
+							kind: 'provider-rate-limit',
+							skippedCount: 0,
+						},
+						conditions: ['provider-rate-limit'],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
 	it('requires person-failure when aggregate failures exceed one provider failure', () => {
 		const status = {
 			observedAt: NOW,

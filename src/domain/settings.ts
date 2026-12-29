@@ -1261,6 +1261,8 @@ function validateStatusConsistency(
 		conditions.includes('provider-incompatibility');
 	if (
 		(conditions.includes('person-failure') && failedCount === 0) ||
+		(conditions.includes('provider-incompatibility') &&
+			failedCount === 0) ||
 		(failedCount > 0 &&
 			!providerFailure &&
 			!conditions.includes('person-failure')) ||
