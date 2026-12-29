@@ -51,15 +51,27 @@ export type SyncOneResult =
 	| { readonly kind: 'skipped'; readonly reason: 'provider-policy' }
 	| { readonly kind: 'failed'; readonly reason: SyncOneFailureReason };
 
+export type SyncLifecycle = Readonly<{ isCurrent: () => boolean }>;
+
 export type SyncPersonExecution = Readonly<{
 	result: SyncOneResult;
 	safeToContinue: boolean;
 	providerWideStop: false | 'incompatibility' | 'rate-limit';
+	interrupted?: Readonly<{
+		githubAccountId: string;
+		requestAttempted: boolean;
+		policy: GitHubPolicyObservation;
+	}>;
 }>;
 
 type ExecutionEvidence = {
 	persisted: boolean;
 	providerWideStop: false | 'incompatibility' | 'rate-limit';
+	interrupted?: Readonly<{
+		githubAccountId: string;
+		requestAttempted: boolean;
+		policy: GitHubPolicyObservation;
+	}>;
 };
 
 export type SyncOneProviderResult =
@@ -80,6 +92,11 @@ export type SyncOneProviderResult =
 			readonly requestAttempted: boolean;
 			readonly failure: { readonly category: string };
 			readonly policy: GitHubPolicyObservation;
+	  }
+	| {
+			readonly kind: 'interrupted';
+			readonly requestAttempted: boolean;
+			readonly policy: GitHubPolicyObservation;
 	  };
 
 type SyncOneEvents = {
@@ -88,6 +105,7 @@ type SyncOneEvents = {
 		readonly githubAccountId: string;
 		readonly globalPolicy?: DevRadarSettingsV4['githubRequestPolicy'];
 		readonly pollNotBefore?: string;
+		readonly isLifecycleCurrent?: () => boolean;
 	}) => Promise<SyncOneProviderResult>;
 };
 
@@ -100,6 +118,12 @@ export type SyncPersonDependencies = {
 	readonly notes: Pick<NotePersistence, 'read' | 'process'>;
 	readonly now: () => string;
 	readonly isSupportedPlatform: () => boolean;
+	readonly lifecycle?: SyncLifecycle;
+	readonly hasPendingProviderPolicy?: () => boolean;
+	readonly retainProviderPolicy?: (
+		githubAccountId: string,
+		policy: GitHubPolicyObservation,
+	) => void;
 };
 
 type ValidPolicy = {
@@ -127,11 +151,21 @@ export class SyncPersonExecutor {
 			providerWideStop: false,
 		};
 		try {
-			const result = await this.executePerson(selection, evidence);
+			const result = this.isLifecycleCurrent()
+				? await this.executePerson(selection, evidence)
+				: this.markInterrupted(
+						evidence,
+						selection.githubAccountId,
+						false,
+						{},
+					);
 			return {
 				result,
 				safeToContinue: result.kind === 'skipped' || evidence.persisted,
 				providerWideStop: evidence.providerWideStop,
+				...(evidence.interrupted === undefined
+					? {}
+					: { interrupted: evidence.interrupted }),
 			};
 		} catch {
 			return {
@@ -167,6 +201,8 @@ export class SyncPersonExecutor {
 		if (!person) return failed('invalid-selection');
 		if (isBlockedByPolicy(settings.value, person, attemptAt))
 			return { kind: 'skipped', reason: 'provider-policy' };
+		if (this.dependencies.hasPendingProviderPolicy?.())
+			return { kind: 'skipped', reason: 'provider-policy' };
 
 		let provider: SyncOneProviderResult;
 		try {
@@ -175,8 +211,16 @@ export class SyncPersonExecutor {
 				githubAccountId: person.githubAccountId,
 				globalPolicy: settings.value.githubRequestPolicy,
 				pollNotBefore: person.syncState.github.pollNotBefore,
+				isLifecycleCurrent: () => this.isLifecycleCurrent(),
 			});
 		} catch {
+			if (!this.isLifecycleCurrent())
+				return this.markInterrupted(
+					evidence,
+					person.githubAccountId,
+					true,
+					{},
+				);
 			return this.finishFailure(
 				{
 					settings: settings.value,
@@ -190,11 +234,25 @@ export class SyncPersonExecutor {
 		}
 
 		const policy = validatePolicy(provider.policy);
+		if (provider.kind === 'interrupted')
+			return this.markInterrupted(
+				evidence,
+				person.githubAccountId,
+				provider.requestAttempted,
+				policy.ok ? policy.value : {},
+			);
 		if (!policy.ok)
 			return this.finishFailure(
 				{ settings: settings.value, person, attemptAt, policy: {} },
 				'configuration',
 				evidence,
+			);
+		if (!this.isLifecycleCurrent())
+			return this.markInterrupted(
+				evidence,
+				person.githubAccountId,
+				provider.requestAttempted,
+				policy.value,
 			);
 
 		if (provider.kind === 'no-request') {
@@ -251,6 +309,13 @@ export class SyncPersonExecutor {
 		let noteMarkdown: string;
 		try {
 			const read = await this.dependencies.notes.read(person.notePath);
+			if (!this.isLifecycleCurrent())
+				return this.markInterrupted(
+					evidence,
+					person.githubAccountId,
+					provider.requestAttempted,
+					policy.value,
+				);
 			if (read.kind === 'failed')
 				return this.finishFailure(
 					{
@@ -264,6 +329,13 @@ export class SyncPersonExecutor {
 				);
 			noteMarkdown = read.markdown;
 		} catch {
+			if (!this.isLifecycleCurrent())
+				return this.markInterrupted(
+					evidence,
+					person.githubAccountId,
+					provider.requestAttempted,
+					policy.value,
+				);
 			return this.finishFailure(
 				{
 					settings: settings.value,
@@ -275,7 +347,6 @@ export class SyncPersonExecutor {
 				evidence,
 			);
 		}
-
 		const identity: PersonIdentity = {
 			username: person.username,
 			githubId: person.githubAccountId,
@@ -332,6 +403,7 @@ export class SyncPersonExecutor {
 			activities: [],
 		};
 		let noteChanged = false;
+		let noteProcessStarted = false;
 		if (
 			preflight.value.markdown !== noteMarkdown ||
 			preliminary.value.accountingCandidates.length > 0
@@ -339,6 +411,14 @@ export class SyncPersonExecutor {
 			let currentConfirmation: ConfirmedAccounting | undefined;
 			let processed;
 			try {
+				if (!this.isLifecycleCurrent())
+					return this.markInterrupted(
+						evidence,
+						person.githubAccountId,
+						provider.requestAttempted,
+						policy.value,
+					);
+				noteProcessStarted = true;
 				processed = await this.dependencies.notes.process<
 					PersonNoteFailure | SyncDomainError
 				>(person.notePath, (currentMarkdown) => {
@@ -449,10 +529,19 @@ export class SyncPersonExecutor {
 			transition.value,
 			policy.value,
 		);
+		if (!noteProcessStarted && !this.isLifecycleCurrent())
+			return this.markInterrupted(
+				evidence,
+				person.githubAccountId,
+				provider.requestAttempted,
+				policy.value,
+			);
 		return this.saveSuccessfulCandidate(
 			candidate,
 			noteChanged ? 'updated' : 'unchanged',
 			evidence,
+			person.githubAccountId,
+			policy.value,
 		);
 	}
 
@@ -476,6 +565,8 @@ export class SyncPersonExecutor {
 			candidate,
 			'failed',
 			evidence,
+			context.person.githubAccountId,
+			context.policy,
 			reason,
 		);
 	}
@@ -484,6 +575,8 @@ export class SyncPersonExecutor {
 		candidate: DevRadarSettingsV4,
 		result: 'updated' | 'unchanged' | 'failed',
 		evidence: ExecutionEvidence,
+		githubAccountId: string,
+		policy: ValidPolicy,
 		reason?: SyncOneFailureReason,
 	): Promise<SyncOneResult> {
 		try {
@@ -491,9 +584,13 @@ export class SyncPersonExecutor {
 				await this.dependencies.settings.saveCandidateWithinMutation(
 					candidate,
 				);
-			if (saved.kind !== 'saved') return failed('persistence');
+			if (saved.kind !== 'saved') {
+				this.retainProviderPolicy(githubAccountId, policy);
+				return failed('persistence');
+			}
 			evidence.persisted = true;
 		} catch {
+			this.retainProviderPolicy(githubAccountId, policy);
 			return failed('persistence');
 		}
 		return result === 'failed'
@@ -506,6 +603,36 @@ export class SyncPersonExecutor {
 			this.dependencies.now(),
 		);
 		return result.ok ? result.value : undefined;
+	}
+
+	private isLifecycleCurrent(): boolean {
+		return this.dependencies.lifecycle?.isCurrent() ?? true;
+	}
+
+	private markInterrupted(
+		evidence: ExecutionEvidence,
+		githubAccountId: string,
+		requestAttempted: boolean,
+		policy: GitHubPolicyObservation,
+	): SyncOneResult {
+		evidence.interrupted = {
+			githubAccountId,
+			requestAttempted,
+			policy,
+		};
+		this.retainProviderPolicy(githubAccountId, policy);
+		return failed('internal');
+	}
+
+	private retainProviderPolicy(
+		githubAccountId: string,
+		policy: GitHubPolicyObservation,
+	): void {
+		try {
+			this.dependencies.retainProviderPolicy?.(githubAccountId, policy);
+		} catch {
+			// Keep the original sync result if the host adapter is unavailable.
+		}
 	}
 }
 

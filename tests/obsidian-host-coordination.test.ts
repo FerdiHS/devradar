@@ -1,0 +1,119 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+	getObsidianHostCoordination,
+	hasPendingGlobalProviderPolicy,
+	hasPendingProviderPolicy,
+	retainPendingProviderPolicy,
+} from '../src/adapters/obsidian-host-coordination';
+
+describe('Obsidian host coordination', () => {
+	it('survives module reevaluation on the same host object', async () => {
+		const host = {};
+		const firstModule =
+			await import('../src/adapters/obsidian-host-coordination');
+		const first = firstModule.getObsidianHostCoordination(host);
+		const oldLifecycle = firstModule.beginHostLifecycle(first);
+		first.pendingProviderPolicy = {
+			rateLimitNotBefore: '2026-12-29T07:00:00.000Z',
+		};
+
+		vi.resetModules();
+		const secondModule =
+			await import('../src/adapters/obsidian-host-coordination');
+		const second = secondModule.getObsidianHostCoordination(host);
+		const newLifecycle = secondModule.beginHostLifecycle(second);
+
+		expect(second).toBe(first);
+		expect(second.mutationGuard).toBe(first.mutationGuard);
+		expect(second.pendingProviderPolicy).toEqual({
+			rateLimitNotBefore: '2026-12-29T07:00:00.000Z',
+		});
+		expect(oldLifecycle.isCurrent()).toBe(false);
+		expect(newLifecycle.isCurrent()).toBe(true);
+	});
+
+	it('keeps independent hosts isolated', async () => {
+		const module =
+			await import('../src/adapters/obsidian-host-coordination');
+		const first = module.getObsidianHostCoordination({});
+		const second = module.getObsidianHostCoordination({});
+
+		expect(second).not.toBe(first);
+		expect(second.mutationGuard).not.toBe(first.mutationGuard);
+	});
+
+	it('retains only monotonic future provider boundaries until they expire', () => {
+		const host = getObsidianHostCoordination({});
+		const now = Date.parse('2026-12-29T06:00:00.000Z');
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{
+				rateLimitNotBefore: '2026-12-29T06:30:00.000Z',
+				pollNotBefore: '2026-12-29T06:10:00.000Z',
+			},
+			now,
+		);
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{
+				rateLimitNotBefore: '2026-12-29T06:20:00.000Z',
+				pollNotBefore: '2026-12-29T06:15:00.000Z',
+			},
+			now,
+		);
+
+		expect(host.pendingProviderPolicy).toEqual({
+			rateLimitNotBefore: '2026-12-29T06:30:00.000Z',
+			person: {
+				githubAccountId: '42',
+				pollNotBefore: '2026-12-29T06:15:00.000Z',
+			},
+		});
+		expect(hasPendingProviderPolicy(host, now)).toBe(true);
+		expect(hasPendingProviderPolicy(host, now + 31 * 60 * 1000)).toBe(
+			false,
+		);
+		expect(host.pendingProviderPolicy).toBeUndefined();
+	});
+
+	it('keeps all provider work blocked while a person poll boundary is pending', () => {
+		const host = getObsidianHostCoordination({});
+		const now = Date.parse('2026-12-29T06:00:00.000Z');
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{ pollNotBefore: '2026-12-29T06:10:00.000Z' },
+			now,
+		);
+
+		expect(hasPendingProviderPolicy(host, now)).toBe(true);
+		expect(host.pendingProviderPolicy).toEqual({
+			person: {
+				githubAccountId: '42',
+				pollNotBefore: '2026-12-29T06:10:00.000Z',
+			},
+		});
+	});
+
+	it('distinguishes pending global policy from a per-person poll boundary', () => {
+		const host = getObsidianHostCoordination({});
+		const now = Date.parse('2026-12-29T06:00:00.000Z');
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{ pollNotBefore: '2026-12-29T06:10:00.000Z' },
+			now,
+		);
+		expect(hasPendingGlobalProviderPolicy(host, now)).toBe(false);
+
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{ rateLimitNotBefore: '2026-12-29T06:15:00.000Z' },
+			now,
+		);
+		expect(hasPendingGlobalProviderPolicy(host, now)).toBe(true);
+	});
+});

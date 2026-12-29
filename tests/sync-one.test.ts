@@ -130,12 +130,12 @@ const dependencies = (
 	providerResult: SyncOneProviderResult = successfulProvider([]),
 ) => {
 	let current = value;
-	const saveCandidateWithinMutation = vi.fn(
-		async (candidate: DevRadarSettingsV4) => {
-			current = candidate;
-			return { kind: 'saved' as const, settings: candidate };
-		},
-	);
+	const saveCandidateWithinMutation = vi.fn<
+		SyncOneDependencies['settings']['saveCandidateWithinMutation']
+	>(async (candidate: DevRadarSettingsV4) => {
+		current = candidate;
+		return { kind: 'saved' as const, settings: candidate };
+	});
 	const settingsAuthority = {
 		getSettingsState: vi.fn(() => ready(current)),
 		saveCandidateWithinMutation,
@@ -161,6 +161,10 @@ const dependencies = (
 	};
 	const mutationGuard: ApplicationMutationGuard = {
 		run: async <T>(operation: () => Promise<T>) => operation(),
+		tryRun: async <T>(operation: () => Promise<T>) => ({
+			kind: 'acquired',
+			value: await operation(),
+		}),
 	};
 	const deps: SyncOneDependencies = {
 		settings: settingsAuthority,
@@ -177,6 +181,200 @@ const dependencies = (
 };
 
 describe('Sync One application', () => {
+	it('does not start work when the lifecycle is already invalid', async () => {
+		const fakes = dependencies();
+		const retainProviderPolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => false },
+			retainProviderPolicy,
+		});
+
+		const execution = await executor.execute({ githubAccountId: '583231' });
+
+		expect(execution.interrupted).toEqual({
+			githubAccountId: '583231',
+			requestAttempted: false,
+			policy: {},
+		});
+		expect(fakes.github.retrieveEvents).not.toHaveBeenCalled();
+		expect(fakes.notes.read).not.toHaveBeenCalled();
+		expect(fakes.notes.process).not.toHaveBeenCalled();
+		expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
+		expect(retainProviderPolicy).toHaveBeenCalledWith('583231', {});
+	});
+
+	it('does not start note work when the lifecycle ends after provider retrieval', async () => {
+		const fakes = dependencies();
+		let current = true;
+		fakes.github.retrieveEvents.mockImplementation(async () => {
+			current = false;
+			return successfulProvider([], {
+				rateLimitNotBefore: '2026-08-20T12:05:00.000Z',
+			});
+		});
+		const latePolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+			retainProviderPolicy: latePolicy,
+		});
+
+		const execution = await executor.execute({
+			githubAccountId: '583231',
+		});
+
+		expect(execution.interrupted).toEqual({
+			githubAccountId: '583231',
+			requestAttempted: true,
+			policy: { rateLimitNotBefore: '2026-08-20T12:05:00.000Z' },
+		});
+		expect(latePolicy).toHaveBeenCalledWith('583231', {
+			rateLimitNotBefore: '2026-08-20T12:05:00.000Z',
+		});
+		expect(fakes.notes.read).not.toHaveBeenCalled();
+		expect(fakes.notes.process).not.toHaveBeenCalled();
+		expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
+	});
+
+	it('does not request provider data while a late policy observation is pending', async () => {
+		const fakes = dependencies();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			hasPendingProviderPolicy: () => true,
+		});
+
+		expect(
+			(await executor.execute({ githubAccountId: '583231' })).result,
+		).toEqual({ kind: 'skipped', reason: 'provider-policy' });
+		expect(fakes.github.retrieveEvents).not.toHaveBeenCalled();
+		expect(fakes.notes.read).not.toHaveBeenCalled();
+		expect(fakes.notes.process).not.toHaveBeenCalled();
+		expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
+	});
+
+	it.each(['failed', 'rejected'] as const)(
+		'does not save a note failure when unload happens during a %s read',
+		async (readOutcome) => {
+			const policy = {
+				pollNotBefore: '2026-08-20T12:10:00.000Z',
+			};
+			const fakes = dependencies(
+				settings(),
+				successfulProvider([], policy),
+			);
+			let current = true;
+			fakes.notes.read.mockImplementation(async () => {
+				current = false;
+				if (readOutcome === 'failed')
+					return {
+						kind: 'failed',
+						error: { kind: 'read-failure' },
+					};
+				throw new Error('read ended after unload');
+			});
+			const retainProviderPolicy = vi.fn();
+			const executor = new SyncPersonExecutor({
+				...fakes.deps,
+				lifecycle: { isCurrent: () => current },
+				retainProviderPolicy,
+			});
+
+			const execution = await executor.execute({
+				githubAccountId: '583231',
+			});
+
+			expect(execution.interrupted).toMatchObject({
+				requestAttempted: true,
+				policy,
+			});
+			expect(fakes.notes.process).not.toHaveBeenCalled();
+			expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
+			expect(retainProviderPolicy).toHaveBeenCalledWith('583231', policy);
+		},
+	);
+
+	it('awaits paired state persistence when unload starts after note processing', async () => {
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')]),
+		);
+		let current = true;
+		fakes.notes.process.mockImplementation(async (_path, transform) => {
+			transform(note());
+			current = false;
+			return { kind: 'changed' };
+		});
+		let saveFinished = false;
+		fakes.saveCandidateWithinMutation.mockImplementation(
+			async (candidate) => {
+				await Promise.resolve();
+				saveFinished = true;
+				return { kind: 'saved', settings: candidate };
+			},
+		);
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+		});
+
+		const execution = await executor.execute({
+			githubAccountId: '583231',
+		});
+
+		expect(saveFinished).toBe(true);
+		expect(execution.result).toEqual({ kind: 'updated' });
+		expect(execution.interrupted).toBeUndefined();
+	});
+
+	it('retains observed provider policy when paired settings persistence fails', async () => {
+		const policy = {
+			rateLimitNotBefore: '2026-08-20T12:05:00.000Z',
+			pollNotBefore: '2026-08-20T12:10:00.000Z',
+		};
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')], policy),
+		);
+		let current = true;
+		fakes.notes.process.mockImplementation(async (_path, transform) => {
+			transform(note());
+			current = false;
+			return { kind: 'changed' };
+		});
+		fakes.saveCandidateWithinMutation.mockResolvedValue({
+			kind: 'write-failure',
+		});
+		const retainProviderPolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+			retainProviderPolicy,
+		});
+
+		const execution = await executor.execute({ githubAccountId: '583231' });
+
+		expect(execution.result).toEqual({
+			kind: 'failed',
+			reason: 'persistence',
+		});
+		expect(execution.interrupted).toBeUndefined();
+		expect(retainProviderPolicy).toHaveBeenCalledWith('583231', policy);
+	});
+
+	it('returns busy without starting person execution when the guard is owned', async () => {
+		const fakes = dependencies();
+		fakes.mutationGuard.tryRun = async () => ({ kind: 'busy' });
+		const executor = new SyncPersonExecutor(fakes.deps);
+		const execute = vi.spyOn(executor, 'execute');
+		const application = new SyncOneApplication(fakes.deps, executor);
+
+		expect(
+			await application.syncOne({ githubAccountId: '583231' }),
+		).toEqual({ kind: 'busy' });
+		expect(execute).not.toHaveBeenCalled();
+	});
+
 	it('exposes whether the per-person boundary completed for Sync All', async () => {
 		const executor = new SyncPersonExecutor(dependencies().deps);
 
@@ -227,9 +425,9 @@ describe('Sync One application', () => {
 	it('delegates once to the shared executor under one guard acquisition', async () => {
 		const fakes = dependencies();
 		let guardCalls = 0;
-		fakes.mutationGuard.run = async <T>(operation: () => Promise<T>) => {
+		fakes.mutationGuard.tryRun = async <T>(operation: () => Promise<T>) => {
 			guardCalls += 1;
-			return operation();
+			return { kind: 'acquired', value: await operation() };
 		};
 		const executor = new SyncPersonExecutor(fakes.deps);
 		const execute = vi.spyOn(executor, 'execute');
@@ -249,10 +447,10 @@ describe('Sync One application', () => {
 			successfulProvider([newActivity]),
 		);
 		const trace: string[] = [];
-		fakes.mutationGuard.run = async <T>(operation: () => Promise<T>) => {
+		fakes.mutationGuard.tryRun = async <T>(operation: () => Promise<T>) => {
 			trace.push('enter');
 			try {
-				return await operation();
+				return { kind: 'acquired', value: await operation() };
 			} finally {
 				trace.push('exit');
 			}
@@ -625,11 +823,11 @@ describe('Sync One application', () => {
 			kind: 'read',
 			markdown: note().replaceAll('octocat', 'current-octocat'),
 		});
-		fakes.mutationGuard.run = async <T>(operation: () => Promise<T>) => {
+		fakes.mutationGuard.tryRun = async <T>(operation: () => Promise<T>) => {
 			vi.spyOn(fakes.deps.settings, 'getSettingsState').mockReturnValue(
 				ready(authoritative),
 			);
-			return operation();
+			return { kind: 'acquired', value: await operation() };
 		};
 
 		const application = new SyncOneApplication(fakes.deps);
@@ -979,6 +1177,10 @@ describe('Sync One application', () => {
 		};
 		const mutationGuard: ApplicationMutationGuard = {
 			run: async <T>(operation: () => Promise<T>) => operation(),
+			tryRun: async <T>(operation: () => Promise<T>) => ({
+				kind: 'acquired',
+				value: await operation(),
+			}),
 		};
 		const settingsAuthority = new SettingsApplication(
 			persistence,

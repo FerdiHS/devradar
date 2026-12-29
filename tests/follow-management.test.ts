@@ -362,6 +362,10 @@ describe('FollowManagementApplication.changeTrackingStart', () => {
 				instant = '2026-08-28T00:01:02.345Z';
 				return operation();
 			},
+			tryRun: async <T>(operation: () => Promise<T>) => ({
+				kind: 'acquired' as const,
+				value: await operation(),
+			}),
 		};
 		const view = harness(settings(), { guard, now });
 

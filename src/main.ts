@@ -10,11 +10,18 @@ import {
 	SettingsApplication,
 	type SettingsRuntimeState,
 } from './application/settings';
-import { createApplicationMutationGuard } from './application/mutation-guard';
+import {
+	beginHostLifecycle,
+	hasPendingGlobalProviderPolicy,
+	hasPendingProviderPolicy,
+	getObsidianHostCoordination,
+	retainPendingProviderPolicy,
+	type LifecycleToken,
+} from './adapters/obsidian-host-coordination';
 import {
 	SyncOneApplication,
+	type SyncOneApplicationResult,
 	type SyncOneFailureReason,
-	type SyncOneResult,
 } from './application/sync-one';
 import {
 	SyncAllApplication,
@@ -88,6 +95,7 @@ export default class DevRadarPlugin extends Plugin {
 	private followManagementApplication!: FollowManagementApplication;
 	private syncOneApplication!: SyncOneApplication;
 	private syncAllApplication!: SyncAllApplication;
+	private lifecycle?: LifecycleToken;
 	private syncPending = false;
 
 	async onload(): Promise<void> {
@@ -106,7 +114,10 @@ export default class DevRadarPlugin extends Plugin {
 			},
 			() => new Date().toISOString(),
 		);
-		const mutationGuard = createApplicationMutationGuard();
+		const hostCoordination = getObsidianHostCoordination(this.app);
+		const lifecycle = beginHostLifecycle(hostCoordination);
+		this.lifecycle = lifecycle;
+		const mutationGuard = hostCoordination.mutationGuard;
 		this.settingsApplication = new SettingsApplication(
 			Platform.isMobile ? undefined : this.persistence,
 			(message) => window.confirm(message),
@@ -127,6 +138,12 @@ export default class DevRadarPlugin extends Plugin {
 			notes,
 			mutationGuard,
 			now: () => new Date().toISOString(),
+			hasPendingGlobalProviderPolicy: () =>
+				hasPendingGlobalProviderPolicy(hostCoordination),
+			retainGlobalProviderPolicy: (notBefore) =>
+				retainPendingProviderPolicy(hostCoordination, undefined, {
+					rateLimitNotBefore: notBefore,
+				}),
 		});
 		this.followManagementApplication = new FollowManagementApplication({
 			settings: this.settingsApplication,
@@ -141,6 +158,15 @@ export default class DevRadarPlugin extends Plugin {
 			notes,
 			now: () => new Date().toISOString(),
 			isSupportedPlatform: () => !isMobilePlatform(),
+			lifecycle,
+			hasPendingProviderPolicy: () =>
+				hasPendingProviderPolicy(hostCoordination),
+			retainProviderPolicy: (githubAccountId, policy) =>
+				retainPendingProviderPolicy(
+					hostCoordination,
+					githubAccountId,
+					policy,
+				),
 		});
 		this.syncOneApplication = new SyncOneApplication(
 			{
@@ -159,6 +185,7 @@ export default class DevRadarPlugin extends Plugin {
 			mutationGuard,
 			now: () => new Date().toISOString(),
 			isSupportedPlatform: () => !isMobilePlatform(),
+			lifecycle,
 		});
 		this.addCommand({
 			id: 'sync-one-followed-person',
@@ -171,6 +198,10 @@ export default class DevRadarPlugin extends Plugin {
 			callback: () => this.startSyncAll(),
 		});
 		this.addSettingTab(new DevRadarSettingTab(this.app, this, this));
+	}
+
+	onunload(): void {
+		this.lifecycle?.invalidate();
 	}
 
 	getSettingsState(): SettingsRuntimeState {
@@ -331,7 +362,12 @@ function isMobilePlatform(): boolean {
 	return Platform.isMobileApp;
 }
 
-function showSyncOneResult(result: SyncOneResult): void {
+function showSyncOneResult(result: SyncOneApplicationResult): void {
+	if (result.kind === 'interrupted') return;
+	if (result.kind === 'busy') {
+		new Notice('A sync is already in progress.');
+		return;
+	}
 	if (result.kind === 'updated') {
 		new Notice("Sync one updated the person's note.");
 		return;
@@ -359,6 +395,11 @@ function showSyncOneResult(result: SyncOneResult): void {
 }
 
 function showSyncAllResult(result: SyncAllResult): void {
+	if (result.kind === 'interrupted') return;
+	if (result.kind === 'busy') {
+		new Notice('A sync is already in progress.');
+		return;
+	}
 	if (result.kind === 'empty') {
 		new Notice('No followed people are available to sync.');
 		return;

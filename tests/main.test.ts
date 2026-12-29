@@ -43,6 +43,7 @@ import type { SyncOneResult } from '../src/application/sync-one';
 import type { SyncAllResult } from '../src/application/sync-all';
 import type { NotePersistence } from '../src/application/note-persistence';
 import type { GitHubAdapter } from '../src/adapters/github';
+import { getObsidianHostCoordination } from '../src/adapters/obsidian-host-coordination';
 import {
 	ACTIVITY_FAMILIES,
 	createIssueCommentActivity,
@@ -187,6 +188,30 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		obsidianNotice.mockReset();
 		modalState.instances.length = 0;
 		vi.stubGlobal('window', { confirm: vi.fn(() => true) });
+	});
+
+	it('waits for host-owned work before a new plugin instance becomes ready', async () => {
+		const first = fakePlugin(async () => EMPTY);
+		await first.onload();
+		const second = fakePlugin(async () => EMPTY);
+		second.app = first.app;
+
+		const hostState = getObsidianHostCoordination(first.app);
+		let release!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const active = hostState.mutationGuard.run(async () => pending);
+		let loaded = false;
+		const loading = second.onload().then(() => {
+			loaded = true;
+		});
+		await Promise.resolve();
+
+		expect(loaded).toBe(false);
+		release();
+		await Promise.all([active, loading]);
+		expect(loaded).toBe(true);
 	});
 
 	it('keeps persistence fail-closed on Mobile without reading data', async () => {

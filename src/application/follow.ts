@@ -75,6 +75,8 @@ type FollowDependencies = {
 	readonly notes: Pick<NotePersistence, 'prepareAssociation'>;
 	readonly mutationGuard: ApplicationMutationGuard;
 	readonly now: () => string;
+	readonly hasPendingGlobalProviderPolicy?: () => boolean;
+	readonly retainGlobalProviderPolicy?: (notBefore: string) => void;
 };
 
 type PreparedDraft = {
@@ -124,6 +126,8 @@ export class FollowApplication {
 		const prepared = prepareDraft(draft, currentInstant);
 		if (!prepared.ok) return failed('invalid-input');
 		if (isBlockedByPolicy(state, currentInstant))
+			return { kind: 'skipped', reason: 'provider-policy' };
+		if (this.dependencies.hasPendingGlobalProviderPolicy?.())
 			return { kind: 'skipped', reason: 'provider-policy' };
 
 		let identityResult: GitHubIdentityResult;
@@ -186,7 +190,10 @@ export class FollowApplication {
 		);
 
 		const saveResult = await this.saveCandidate(candidate);
-		if (saveResult.kind !== 'saved') return failed('persistence');
+		if (saveResult.kind !== 'saved') {
+			this.retainGlobalProviderPolicy(policy);
+			return failed('persistence');
+		}
 		return {
 			kind: 'followed',
 			identity: {
@@ -204,7 +211,19 @@ export class FollowApplication {
 		if (!policy.material) return failed(reason);
 		const saved =
 			(await this.saveCandidate(policy.settings)).kind === 'saved';
+		if (!saved) this.retainGlobalProviderPolicy(policy);
 		return saved ? failed(reason) : failed('persistence');
+	}
+
+	private retainGlobalProviderPolicy(policy: PolicyMerge): void {
+		const notBefore =
+			policy.settings.githubRequestPolicy?.rateLimitNotBefore;
+		if (!policy.material || notBefore === undefined) return;
+		try {
+			this.dependencies.retainGlobalProviderPolicy?.(notBefore);
+		} catch {
+			// Keep the Follow result if host coordination is unavailable.
+		}
 	}
 
 	private async saveCandidate(
