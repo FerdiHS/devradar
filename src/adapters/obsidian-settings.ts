@@ -1,6 +1,6 @@
 import {
 	parsePersistedSettings,
-	validatePersistedSettingsV3,
+	validatePersistedSettingsV4,
 } from '../domain/settings';
 import type {
 	SettingsLoadResult,
@@ -62,9 +62,9 @@ export class ObsidianSettingsPersistence implements SettingsPersistence {
 	}
 
 	async save(candidate: unknown): Promise<SettingsSaveResult> {
-		let result: ReturnType<typeof validatePersistedSettingsV3>;
+		let result: ReturnType<typeof validatePersistedSettingsV4>;
 		try {
-			result = validatePersistedSettingsV3(candidate, this.now());
+			result = validatePersistedSettingsV4(candidate, this.now());
 		} catch {
 			return { kind: 'internal-failure' };
 		}
@@ -101,7 +101,7 @@ function classifyValidationFailure(
 		if (
 			typeof descriptor.value === 'number' &&
 			Number.isInteger(descriptor.value) &&
-			descriptor.value > 3
+			descriptor.value > 4
 		)
 			return 'future-schema';
 		if (hasUnsafeReflection(raw)) return 'unclassifiable';

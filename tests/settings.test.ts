@@ -9,14 +9,16 @@ import { ACTIVITY_FAMILIES } from '../src/domain/activity';
 import {
 	canonicalizeDraftNotePath,
 	createEmptyPersonSyncState,
+	createEmptySettingsV4,
 	createEmptySettingsV1,
-	createEmptySettingsV3,
+	createDefaultAutomaticSyncSettings,
 	migrateSettingsV1ToV3,
 	parsePersistedSettings,
-	type DevRadarSettingsV3,
+	type DevRadarSettingsV4,
 	validateCanonicalPluginTimestamp,
 	validatePersistedSettingsV1,
 	validatePersistedSettingsV2,
+	validatePersistedSettingsV4,
 } from '../src/domain/settings';
 
 const NOW = '2026-08-20T12:00:00.000Z';
@@ -86,6 +88,22 @@ function validSettingsV2(overrides: Record<string, unknown> = {}) {
 	};
 }
 
+function validSettingsV4(automaticOverrides: Record<string, unknown> = {}) {
+	return {
+		schemaVersion: 4,
+		followedPeople: [],
+		enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+		automaticSync: {
+			syncOnStartup: true,
+			periodicSyncEnabled: false,
+			periodicSyncIntervalMinutes: 240,
+			noticePreference: 'all-results',
+			reportedUnresolvedConditions: [],
+			...automaticOverrides,
+		},
+	};
+}
+
 function expectV2Failure(
 	input: unknown,
 	code: string,
@@ -125,8 +143,9 @@ describe('settings schema migration', () => {
 			value: {
 				settings: {
 					...input,
-					schemaVersion: 3,
+					schemaVersion: 4,
 					enabledActivityFamilies: ['push', 'pull-request', 'issue'],
+					automaticSync: createDefaultAutomaticSyncSettings(),
 				},
 				needsMigration: true,
 			},
@@ -143,9 +162,10 @@ describe('settings schema migration', () => {
 			ok: true,
 			value: {
 				settings: {
-					schemaVersion: 3,
+					schemaVersion: 4,
 					followedPeople: [],
 					enabledActivityFamilies: ['push', 'pull-request', 'issue'],
+					automaticSync: createDefaultAutomaticSyncSettings(),
 				},
 				needsMigration: true,
 			},
@@ -154,9 +174,10 @@ describe('settings schema migration', () => {
 			ok: true,
 			value: {
 				settings: {
-					schemaVersion: 3,
+					schemaVersion: 4,
 					followedPeople: [],
 					enabledActivityFamilies: ['push', 'pull-request', 'issue'],
+					automaticSync: createDefaultAutomaticSyncSettings(),
 				},
 				needsMigration: false,
 			},
@@ -179,15 +200,16 @@ describe('settings schema migration', () => {
 	});
 });
 
-describe('schema-v3 settings construction', () => {
-	it('constructs fresh V3 settings with only the original activity families enabled', () => {
-		const settings = createEmptySettingsV3();
-		const secondSettings = createEmptySettingsV3();
+describe('schema-v4 settings construction', () => {
+	it('constructs fresh V4 settings with automation disabled and original families enabled', () => {
+		const settings = createEmptySettingsV4();
+		const secondSettings = createEmptySettingsV4();
 
 		expect(settings).toEqual({
-			schemaVersion: 3,
+			schemaVersion: 4,
 			followedPeople: [],
 			enabledActivityFamilies: ['push', 'pull-request', 'issue'],
+			automaticSync: createDefaultAutomaticSyncSettings(),
 		});
 		expect(settings).not.toBe(secondSettings);
 		expect(settings.enabledActivityFamilies).not.toBe(
@@ -230,6 +252,362 @@ describe('schema-v3 settings construction', () => {
 				error: { code: testCase.code, path: testCase.path },
 			});
 		}
+	});
+});
+
+describe('schema-v4 automatic settings validation', () => {
+	it('accepts a bounded automatic result and preserves disabled interval preferences', () => {
+		const settings = validSettingsV4({
+			periodicSyncIntervalMinutes: 120,
+			lastAutomaticSync: {
+				observedAt: NOW,
+				triggerSequence: 0,
+				trigger: 'periodic',
+				result: 'updated',
+				updatedCount: 1,
+				unchangedCount: 0,
+				failedCount: 0,
+				skippedCount: 0,
+				unattemptedCount: 0,
+				conditions: [],
+			},
+		});
+
+		expect(validatePersistedSettingsV4(settings, NOW)).toMatchObject({
+			ok: true,
+			value: {
+				automaticSync: {
+					periodicSyncEnabled: false,
+					periodicSyncIntervalMinutes: 120,
+					lastAutomaticSync: { updatedCount: 1 },
+				},
+			},
+		});
+	});
+
+	it('rejects invalid preferences, duplicate conditions, and inconsistent statuses', () => {
+		const cases: Array<{ value: Record<string, unknown>; path: string }> = [
+			{
+				value: { periodicSyncIntervalMinutes: 45 },
+				path: '/automaticSync/periodicSyncIntervalMinutes',
+			},
+			{
+				value: {
+					reportedUnresolvedConditions: [
+						'person-failure',
+						'person-failure',
+					],
+				},
+				path: '/automaticSync/reportedUnresolvedConditions/1',
+			},
+			{
+				value: {
+					lastAutomaticSync: {
+						observedAt: NOW,
+						triggerSequence: 0,
+						trigger: 'periodic',
+						result: 'updated',
+						updatedCount: 0,
+						unchangedCount: 0,
+						failedCount: 0,
+						skippedCount: 0,
+						unattemptedCount: 0,
+						conditions: [],
+					},
+				},
+				path: '/automaticSync/lastAutomaticSync',
+			},
+		];
+		for (const testCase of cases) {
+			const automaticSync = {
+				...validSettingsV4().automaticSync,
+				...testCase.value,
+			};
+			expect(
+				validatePersistedSettingsV4(
+					{ ...validSettingsV4(), automaticSync },
+					NOW,
+				),
+			).toMatchObject({ ok: false, error: { path: testCase.path } });
+		}
+	});
+
+	it('rejects unsafe counts and provider stop fields that contradict the status', () => {
+		const baseStatus = {
+			observedAt: '2026-08-21T12:00:00.000Z',
+			triggerSequence: Number.MAX_SAFE_INTEGER,
+			trigger: 'periodic',
+			result: 'skipped',
+			updatedCount: 0,
+			unchangedCount: 0,
+			failedCount: 0,
+			skippedCount: 1,
+			unattemptedCount: 0,
+			conditions: ['provider-rate-limit'],
+			stop: {
+				kind: 'provider-rate-limit',
+				skippedCount: 1,
+				nextPermittedAt: '2026-08-19T12:00:00.000Z',
+			},
+		};
+		const missingUnattemptedCount = { ...baseStatus };
+		Reflect.deleteProperty(missingUnattemptedCount, 'unattemptedCount');
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({ lastAutomaticSync: baseStatus }),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+		for (const status of [
+			{ ...baseStatus, triggerSequence: Number.MAX_SAFE_INTEGER + 1 },
+			{ ...baseStatus, skippedCount: -1 },
+			{ ...baseStatus, conditions: [] },
+			missingUnattemptedCount,
+			{
+				...baseStatus,
+				stop: { kind: 'provider-rate-limit', skippedCount: 2 },
+			},
+		]) {
+			expect(
+				validatePersistedSettingsV4(
+					validSettingsV4({ lastAutomaticSync: status }),
+					NOW,
+				),
+			).toMatchObject({ ok: false });
+		}
+	});
+
+	it('accepts per-person polling skips without a provider-wide stop', () => {
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						observedAt: NOW,
+						triggerSequence: 1,
+						trigger: 'periodic',
+						result: 'skipped',
+						updatedCount: 0,
+						unchangedCount: 0,
+						failedCount: 0,
+						skippedCount: 2,
+						unattemptedCount: 0,
+						conditions: [],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
+	it('requires a person-failure condition when a person failed', () => {
+		const status = {
+			observedAt: NOW,
+			triggerSequence: 1,
+			trigger: 'periodic',
+			result: 'partial',
+			updatedCount: 1,
+			unchangedCount: 0,
+			failedCount: 1,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			conditions: ['person-failure'],
+		};
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({ lastAutomaticSync: status }),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: { ...status, conditions: [] },
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: false });
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						...status,
+						result: 'updated',
+						updatedCount: 1,
+						failedCount: 0,
+						conditions: ['person-failure'],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: false });
+	});
+
+	it('does not classify a provider-wide failure as a person failure', () => {
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						observedAt: NOW,
+						triggerSequence: 1,
+						trigger: 'periodic',
+						result: 'failed',
+						updatedCount: 0,
+						unchangedCount: 0,
+						failedCount: 1,
+						skippedCount: 0,
+						unattemptedCount: 0,
+						stop: {
+							kind: 'provider-rate-limit',
+							skippedCount: 0,
+						},
+						conditions: ['provider-rate-limit'],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
+	it('accepts provider-incompatibility failures without a person-failure condition', () => {
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						observedAt: NOW,
+						triggerSequence: 1,
+						trigger: 'periodic',
+						result: 'failed',
+						updatedCount: 0,
+						unchangedCount: 0,
+						failedCount: 1,
+						skippedCount: 0,
+						unattemptedCount: 0,
+						stop: {
+							kind: 'provider-incompatibility',
+							skippedCount: 0,
+							nextPermittedAt: '2026-08-21T12:00:00.000Z',
+						},
+						conditions: [
+							'provider-incompatibility',
+							'provider-rate-limit',
+						],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
+	it('requires a failure count for provider incompatibility but not rate-limit evidence', () => {
+		const status = {
+			observedAt: NOW,
+			triggerSequence: 1,
+			trigger: 'periodic',
+			result: 'updated',
+			updatedCount: 1,
+			unchangedCount: 0,
+			failedCount: 0,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			stop: {
+				kind: 'provider-incompatibility',
+				skippedCount: 0,
+			},
+			conditions: ['provider-incompatibility'],
+		};
+		for (const inconsistent of [
+			status,
+			{
+				...status,
+				result: 'skipped',
+				updatedCount: 0,
+				skippedCount: 1,
+				stop: {
+					kind: 'provider-incompatibility',
+					skippedCount: 1,
+				},
+			},
+		])
+			expect(
+				validatePersistedSettingsV4(
+					validSettingsV4({ lastAutomaticSync: inconsistent }),
+					NOW,
+				),
+			).toMatchObject({ ok: false });
+
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						...status,
+						stop: {
+							kind: 'provider-rate-limit',
+							skippedCount: 0,
+						},
+						conditions: ['provider-rate-limit'],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
+	it('requires person-failure when aggregate failures exceed one provider failure', () => {
+		const status = {
+			observedAt: NOW,
+			triggerSequence: 1,
+			trigger: 'periodic',
+			result: 'failed',
+			updatedCount: 0,
+			unchangedCount: 0,
+			failedCount: 2,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			stop: {
+				kind: 'provider-incompatibility',
+				skippedCount: 0,
+			},
+			conditions: ['provider-incompatibility'],
+		};
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({ lastAutomaticSync: status }),
+				NOW,
+			),
+		).toMatchObject({ ok: false });
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						...status,
+						conditions: [
+							'person-failure',
+							'provider-incompatibility',
+						],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
+	it('rejects malformed and future V4 settings without repairing them', () => {
+		const valid = validSettingsV4();
+		expect(
+			validatePersistedSettingsV4(
+				{
+					...valid,
+					automaticSync: { ...valid.automaticSync, extra: true },
+				},
+				NOW,
+			),
+		).toMatchObject({ ok: false, error: { code: 'unexpected-field' } });
+		expect(
+			validatePersistedSettingsV4({ ...valid, schemaVersion: 5 }, NOW),
+		).toMatchObject({
+			ok: false,
+			error: { code: 'unsupported-schema-version' },
+		});
 	});
 });
 
@@ -286,7 +664,7 @@ describe('schema-v2 persisted validation', () => {
 		}
 	});
 
-	it('migrates V2 follow and provider state to V3 with its selected families', () => {
+	it('migrates V2 follow and provider state to V4 with its selected families', () => {
 		const person = validPerson({
 			syncState: {
 				lastAttemptAt: '2026-08-20T10:00:00.000Z',
@@ -307,25 +685,33 @@ describe('schema-v2 persisted validation', () => {
 			value: {
 				needsMigration: true,
 				settings: {
-					schemaVersion: 3,
+					schemaVersion: 4,
 					followedPeople: [person],
 					githubRequestPolicy: {
 						rateLimitNotBefore: '2026-08-21T00:00:00.000Z',
 					},
 					enabledActivityFamilies: ['pull-request', 'issue'],
+					automaticSync: createDefaultAutomaticSyncSettings(),
 				},
 			},
 		});
-		const current = {
+		const currentV3 = {
 			schemaVersion: 3,
 			followedPeople: [],
 			enabledActivityFamilies: ['pull-request-review', 'comment'],
 		};
-		expect(parsePersistedSettings(current, NOW)).toEqual({
+		expect(parsePersistedSettings(currentV3, NOW)).toEqual({
 			ok: true,
-			value: { settings: current, needsMigration: false },
+			value: {
+				settings: {
+					...currentV3,
+					schemaVersion: 4,
+					automaticSync: createDefaultAutomaticSyncSettings(),
+				},
+				needsMigration: true,
+			},
 		});
-		expect(parsePersistedSettings({ schemaVersion: 4 }, NOW)).toMatchObject(
+		expect(parsePersistedSettings({ schemaVersion: 5 }, NOW)).toMatchObject(
 			{
 				ok: false,
 				error: {
@@ -1601,11 +1987,12 @@ describe('draft note-path canonicalization', () => {
 });
 
 describe('SettingsApplication candidate saves', () => {
-	function candidate(): DevRadarSettingsV3 {
+	function candidate(): DevRadarSettingsV4 {
 		return {
-			schemaVersion: 3,
+			schemaVersion: 4,
 			followedPeople: [],
 			enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+			automaticSync: createDefaultAutomaticSyncSettings(),
 			githubRequestPolicy: {
 				rateLimitNotBefore: '2026-08-21T00:00:00.000Z',
 			},
@@ -1623,7 +2010,7 @@ describe('SettingsApplication candidate saves', () => {
 	}
 
 	it('makes a saved complete candidate authoritative after persistence', async () => {
-		const initial = createEmptySettingsV3();
+		const initial = createEmptySettingsV4();
 		const next = candidate();
 		const persistence: SettingsPersistence = {
 			load: async () => ({
@@ -1633,7 +2020,7 @@ describe('SettingsApplication candidate saves', () => {
 			}),
 			save: async (value) => ({
 				kind: 'saved',
-				settings: value as DevRadarSettingsV3,
+				settings: value as DevRadarSettingsV4,
 			}),
 		};
 		const settings = application(persistence);
@@ -1649,7 +2036,7 @@ describe('SettingsApplication candidate saves', () => {
 	});
 
 	it('enters recovery without exposing a failed candidate', async () => {
-		const initial = createEmptySettingsV3();
+		const initial = createEmptySettingsV4();
 		const next = candidate();
 		const persistence: SettingsPersistence = {
 			load: async () => ({
@@ -1675,7 +2062,7 @@ describe('SettingsApplication candidate saves', () => {
 		const persistence: SettingsPersistence = {
 			load: async () => ({
 				kind: 'loaded',
-				settings: createEmptySettingsV3(),
+				settings: createEmptySettingsV4(),
 				needsMigration: false,
 			}),
 			save: async () => {
@@ -1704,14 +2091,14 @@ describe('SettingsApplication candidate saves', () => {
 		const persistence: SettingsPersistence = {
 			load: async () => ({
 				kind: 'loaded',
-				settings: createEmptySettingsV3(),
+				settings: createEmptySettingsV4(),
 				needsMigration: false,
 			}),
 			save: async (value) => {
 				events.push('save-start');
 				await blocked;
 				events.push('save-end');
-				return { kind: 'saved', settings: value as DevRadarSettingsV3 };
+				return { kind: 'saved', settings: value as DevRadarSettingsV4 };
 			},
 		};
 		const settings = new SettingsApplication(
@@ -1735,8 +2122,8 @@ describe('SettingsApplication candidate saves', () => {
 	});
 
 	it('persists a legacy load before exposing ready runtime state', async () => {
-		const migrated = createEmptySettingsV3();
-		const saved: DevRadarSettingsV3[] = [];
+		const migrated = createEmptySettingsV4();
+		const saved: DevRadarSettingsV4[] = [];
 		let stateDuringMigration: SettingsRuntimeState | undefined;
 		const persistence: SettingsPersistence = {
 			load: async () => ({
@@ -1745,9 +2132,9 @@ describe('SettingsApplication candidate saves', () => {
 				needsMigration: true,
 			}),
 			save: async (value) => {
-				saved.push(value as DevRadarSettingsV3);
+				saved.push(value as DevRadarSettingsV4);
 				stateDuringMigration = settings.getSettingsState();
-				return { kind: 'saved', settings: value as DevRadarSettingsV3 };
+				return { kind: 'saved', settings: value as DevRadarSettingsV4 };
 			},
 		};
 		const settings = application(persistence);
@@ -1766,7 +2153,7 @@ describe('SettingsApplication candidate saves', () => {
 		const persistence: SettingsPersistence = {
 			load: async () => ({
 				kind: 'loaded',
-				settings: createEmptySettingsV3(),
+				settings: createEmptySettingsV4(),
 				needsMigration: true,
 			}),
 			save: async () => ({ kind: 'write-failure' }),
@@ -1782,8 +2169,14 @@ describe('SettingsApplication candidate saves', () => {
 	});
 
 	it('updates only activity families from the current authoritative settings', async () => {
-		const initial: DevRadarSettingsV3 = {
-			...createEmptySettingsV3(),
+		const initial: DevRadarSettingsV4 = {
+			...createEmptySettingsV4(),
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				syncOnStartup: true,
+				periodicSyncIntervalMinutes: 240,
+				reportedUnresolvedConditions: ['provider-rate-limit'],
+			},
 			followedPeople: [
 				{
 					username: 'octocat',
@@ -1809,7 +2202,7 @@ describe('SettingsApplication candidate saves', () => {
 				rateLimitNotBefore: '2026-08-21T00:00:00.000Z',
 			},
 		};
-		let saved!: DevRadarSettingsV3;
+		let saved!: DevRadarSettingsV4;
 		const persistence: SettingsPersistence = {
 			load: async () => ({
 				kind: 'loaded',
@@ -1817,7 +2210,7 @@ describe('SettingsApplication candidate saves', () => {
 				needsMigration: false,
 			}),
 			save: async (value) => {
-				saved = value as DevRadarSettingsV3;
+				saved = value as DevRadarSettingsV4;
 				return { kind: 'saved', settings: saved };
 			},
 		};
@@ -1830,6 +2223,184 @@ describe('SettingsApplication candidate saves', () => {
 		expect(saved).toEqual({
 			...initial,
 			enabledActivityFamilies: ['push'],
+		});
+		expect(saved.automaticSync).toEqual(initial.automaticSync);
+	});
+
+	it('saves automatic preferences from current settings and clears suppression only when notice preference changes', async () => {
+		const initial: DevRadarSettingsV4 = {
+			...createEmptySettingsV4(),
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				periodicSyncEnabled: true,
+				periodicSyncIntervalMinutes: 120,
+				reportedUnresolvedConditions: ['person-failure'],
+			},
+		};
+		const saved: DevRadarSettingsV4[] = [];
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				const candidate = value as DevRadarSettingsV4;
+				saved.push(candidate);
+				return { kind: 'saved', settings: candidate };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const first = await settings.saveAutomaticPreferences({
+			periodicSyncEnabled: false,
+		});
+		const second = await settings.saveAutomaticPreferences({
+			noticePreference: 'all-results',
+		});
+
+		expect(first.kind).toBe('saved');
+		expect(second.kind).toBe('saved');
+		expect(saved.map((candidate) => candidate.automaticSync)).toEqual([
+			{
+				...initial.automaticSync,
+				periodicSyncEnabled: false,
+			},
+			{
+				...initial.automaticSync,
+				periodicSyncEnabled: false,
+				noticePreference: 'all-results',
+				reportedUnresolvedConditions: [],
+			},
+		]);
+	});
+
+	it('ignores stale status fields on a wider preference change object', async () => {
+		const currentStatus = {
+			observedAt: NOW,
+			triggerSequence: 2,
+			trigger: 'periodic' as const,
+			result: 'updated' as const,
+			updatedCount: 1,
+			unchangedCount: 0,
+			failedCount: 0,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			conditions: [],
+		};
+		const initial: DevRadarSettingsV4 = {
+			...createEmptySettingsV4(),
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				lastAutomaticSync: currentStatus,
+				reportedUnresolvedConditions: ['person-failure'],
+			},
+		};
+		let saved: DevRadarSettingsV4 | undefined;
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				saved = value as DevRadarSettingsV4;
+				return { kind: 'saved', settings: saved };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const widerChange = {
+			syncOnStartup: true,
+			lastAutomaticSync: { ...currentStatus, triggerSequence: 1 },
+			reportedUnresolvedConditions: [],
+		};
+		await settings.saveAutomaticPreferences(widerChange);
+
+		expect(saved?.automaticSync).toEqual({
+			...initial.automaticSync,
+			syncOnStartup: true,
+		});
+	});
+
+	it('merges overlapping automatic preference changes in the shared mutation guard', async () => {
+		const initial = createEmptySettingsV4();
+		const saved: DevRadarSettingsV4[] = [];
+		let signalFirstSave!: () => void;
+		let releaseFirstSave!: () => void;
+		const firstSaveStarted = new Promise<void>((resolve) => {
+			signalFirstSave = resolve;
+		});
+		const firstSaveBlocked = new Promise<void>((resolve) => {
+			releaseFirstSave = resolve;
+		});
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				const candidate = value as DevRadarSettingsV4;
+				saved.push(candidate);
+				if (saved.length === 1) {
+					signalFirstSave();
+					await firstSaveBlocked;
+				}
+				return { kind: 'saved', settings: candidate };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const startupSave = settings.saveAutomaticPreferences({
+			syncOnStartup: true,
+		});
+		await firstSaveStarted;
+		const periodicSave = settings.saveAutomaticPreferences({
+			periodicSyncEnabled: true,
+		});
+		await Promise.resolve();
+		expect(saved).toHaveLength(1);
+		releaseFirstSave();
+		await Promise.all([startupSave, periodicSave]);
+
+		expect(saved.map((candidate) => candidate.automaticSync)).toEqual([
+			{
+				...initial.automaticSync,
+				syncOnStartup: true,
+			},
+			{
+				...initial.automaticSync,
+				syncOnStartup: true,
+				periodicSyncEnabled: true,
+			},
+		]);
+	});
+
+	it('does not publish automatic preferences when persistence fails', async () => {
+		const initial = createEmptySettingsV4();
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async () => ({ kind: 'write-failure' }),
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const result = await settings.saveAutomaticPreferences({
+			syncOnStartup: true,
+		});
+
+		expect(result).toEqual({ kind: 'write-failure' });
+		expect(settings.getSettingsState()).toEqual({
+			kind: 'recovery',
+			diagnostic: { kind: 'write-failure' },
 		});
 	});
 });

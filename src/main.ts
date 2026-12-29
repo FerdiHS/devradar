@@ -195,6 +195,12 @@ export default class DevRadarPlugin extends Plugin {
 		return this.settingsApplication.saveActivityFamilies(families);
 	}
 
+	async saveAutomaticPreferences(
+		change: import('./application/settings').AutomaticSyncPreferenceChange,
+	): Promise<import('./application/settings').SettingsSaveResult> {
+		return this.settingsApplication.saveAutomaticPreferences(change);
+	}
+
 	isFollowPending(): boolean {
 		return this.followApplication.isPending();
 	}

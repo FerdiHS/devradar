@@ -7,7 +7,7 @@ import {
 	canonicalizeDraftNotePath,
 	createEmptyPersonSyncState,
 	validateCanonicalPluginTimestamp,
-	type DevRadarSettingsV3,
+	type DevRadarSettingsV4,
 	type FollowedPersonV1,
 } from '../domain/settings';
 import {
@@ -84,7 +84,7 @@ type PreparedDraft = {
 };
 
 type PolicyMerge = {
-	readonly settings: DevRadarSettingsV3;
+	readonly settings: DevRadarSettingsV4;
 	readonly material: boolean;
 };
 
@@ -208,7 +208,7 @@ export class FollowApplication {
 	}
 
 	private async saveCandidate(
-		candidate: DevRadarSettingsV3,
+		candidate: DevRadarSettingsV4,
 	): Promise<SettingsSaveResult> {
 		try {
 			return await this.dependencies.settings.saveCandidateWithinMutation(
@@ -289,7 +289,7 @@ function hasDuplicateAssociation(
 }
 
 function mergePolicy(
-	current: DevRadarSettingsV3,
+	current: DevRadarSettingsV4,
 	observation: GitHubPolicyObservation,
 ): PolicyMerge {
 	const settings = cloneSettings(current);
@@ -315,9 +315,9 @@ function mergePolicy(
 	return { settings, material };
 }
 
-function cloneSettings(current: DevRadarSettingsV3): DevRadarSettingsV3 {
+function cloneSettings(current: DevRadarSettingsV4): DevRadarSettingsV4 {
 	return {
-		schemaVersion: 3,
+		schemaVersion: 4,
 		followedPeople: current.followedPeople.map((person) => ({
 			...person,
 			trackingStart:
@@ -336,15 +336,41 @@ function cloneSettings(current: DevRadarSettingsV3): DevRadarSettingsV3 {
 			? {}
 			: { githubRequestPolicy: { ...current.githubRequestPolicy } }),
 		enabledActivityFamilies: [...current.enabledActivityFamilies],
+		automaticSync: {
+			...current.automaticSync,
+			reportedUnresolvedConditions: [
+				...current.automaticSync.reportedUnresolvedConditions,
+			],
+			...(current.automaticSync.lastAutomaticSync === undefined
+				? {}
+				: {
+						lastAutomaticSync: {
+							...current.automaticSync.lastAutomaticSync,
+							conditions: [
+								...current.automaticSync.lastAutomaticSync
+									.conditions,
+							],
+							...(current.automaticSync.lastAutomaticSync.stop ===
+							undefined
+								? {}
+								: {
+										stop: {
+											...current.automaticSync
+												.lastAutomaticSync.stop,
+										},
+									}),
+						},
+					}),
+		},
 	};
 }
 
 function addAssociation(
-	settings: DevRadarSettingsV3,
+	settings: DevRadarSettingsV4,
 	identity: GitHubIdentity,
 	draft: PreparedDraft,
 	commitInstant: string,
-): DevRadarSettingsV3 {
+): DevRadarSettingsV4 {
 	const trackingStart =
 		draft.trackingStart.mode === 'now'
 			? { mode: 'from-now' as const, at: commitInstant }

@@ -21,7 +21,8 @@ import { SyncPersonExecutor } from '../src/application/sync-person';
 import type { GitHubPolicyObservation } from '../src/application/github-identity';
 import {
 	createEmptyPersonSyncState,
-	type DevRadarSettingsV3,
+	createDefaultAutomaticSyncSettings,
+	type DevRadarSettingsV4,
 } from '../src/domain/settings';
 import {
 	SettingsApplication,
@@ -92,9 +93,9 @@ const pullRequestActivity = (providerEventId: string): Activity => {
 };
 
 const settings = (
-	overrides: Partial<DevRadarSettingsV3> = {},
-): DevRadarSettingsV3 => ({
-	schemaVersion: 3,
+	overrides: Partial<DevRadarSettingsV4> = {},
+): DevRadarSettingsV4 => ({
+	schemaVersion: 4,
 	followedPeople: [
 		{
 			username: 'octocat',
@@ -105,6 +106,7 @@ const settings = (
 		},
 	],
 	enabledActivityFamilies: [...ACTIVITY_FAMILIES],
+	automaticSync: createDefaultAutomaticSyncSettings(),
 	...overrides,
 });
 
@@ -129,7 +131,7 @@ const dependencies = (
 ) => {
 	let current = value;
 	const saveCandidateWithinMutation = vi.fn(
-		async (candidate: DevRadarSettingsV3) => {
+		async (candidate: DevRadarSettingsV4) => {
 			current = candidate;
 			return { kind: 'saved' as const, settings: candidate };
 		},
@@ -969,7 +971,7 @@ describe('Sync One application', () => {
 				settings: initialSettings,
 				needsMigration: false,
 			})),
-			save: vi.fn(async (candidate: DevRadarSettingsV3) => {
+			save: vi.fn(async (candidate: DevRadarSettingsV4) => {
 				saveCalls += 1;
 				if (saveCalls === 1) return { kind: 'write-failure' as const };
 				return { kind: 'saved' as const, settings: candidate };

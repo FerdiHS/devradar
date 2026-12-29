@@ -21,7 +21,10 @@ import {
 } from '../src/settings';
 import type { GitHubIdentity } from '../src/application/github-identity';
 import { ACTIVITY_FAMILIES } from '../src/domain/activity';
-import { createEmptySettingsV3 } from '../src/domain/settings';
+import {
+	createDefaultAutomaticSyncSettings,
+	createEmptySettingsV4,
+} from '../src/domain/settings';
 
 class FakeElement {
 	children: FakeElement[] = [];
@@ -118,10 +121,33 @@ function renderedDefinition(
 	return controlEl;
 }
 
+type SettingsPresentation = 'declarative' | 'imperative';
+
+function automaticControl(
+	view: ReturnType<typeof tabFor>,
+	presentation: SettingsPresentation,
+	id: string,
+): FakeElement {
+	const nameById: Record<string, string> = {
+		'devradar-sync-on-startup': 'Sync on startup',
+		'devradar-periodic-sync': 'Periodic Sync All',
+		'devradar-periodic-sync-interval': 'Periodic sync interval',
+		'devradar-automatic-notice-preference': 'Automatic notice preference',
+	};
+	const root =
+		presentation === 'imperative'
+			? view.root
+			: renderedDefinition(view.tab, nameById[id] ?? '');
+	const control = allElements(root).find((element) => element.id === id);
+	if (!control) throw new Error(`expected automatic setting control: ${id}`);
+	return control;
+}
+
 const readyEmpty: SettingsRuntimeState = {
 	kind: 'ready',
 	settings: {
-		schemaVersion: 3,
+		schemaVersion: 4,
+		automaticSync: createDefaultAutomaticSyncSettings(),
 		followedPeople: [],
 		enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 	},
@@ -130,7 +156,8 @@ const readyEmpty: SettingsRuntimeState = {
 const readyWithFollowedPerson: SettingsRuntimeState = {
 	kind: 'ready',
 	settings: {
-		schemaVersion: 3,
+		schemaVersion: 4,
+		automaticSync: createDefaultAutomaticSyncSettings(),
 		followedPeople: [
 			{
 				username: 'octocat',
@@ -155,9 +182,15 @@ function tabFor(state: SettingsRuntimeState, pending = false) {
 	const saveActivityFamilies = vi.fn<SettingsTabHost['saveActivityFamilies']>(
 		async () => ({
 			kind: 'saved' as const,
-			settings: createEmptySettingsV3(),
+			settings: createEmptySettingsV4(),
 		}),
 	);
+	const saveAutomaticPreferences = vi.fn<
+		SettingsTabHost['saveAutomaticPreferences']
+	>(async () => ({
+		kind: 'saved' as const,
+		settings: createEmptySettingsV4(),
+	}));
 	const unfollow = vi.fn<SettingsTabHost['unfollow']>(async () => ({
 		kind: 'cancelled',
 	}));
@@ -179,6 +212,7 @@ function tabFor(state: SettingsRuntimeState, pending = false) {
 		changeTrackingStart,
 		changeNotePath,
 		saveActivityFamilies,
+		saveAutomaticPreferences,
 	};
 	const tab = new DevRadarSettingTab({} as never, {} as never, host);
 	const root = new FakeElement();
@@ -194,6 +228,7 @@ function tabFor(state: SettingsRuntimeState, pending = false) {
 		changeTrackingStart,
 		changeNotePath,
 		saveActivityFamilies,
+		saveAutomaticPreferences,
 		setState: (next: SettingsRuntimeState) => {
 			currentState = next;
 		},
@@ -214,7 +249,7 @@ function fromDateForm(view: ReturnType<typeof tabFor>) {
 	notePath.value = 'People/octocat.md';
 	notePath.emit('input');
 	const trackingStart = allElements(view.root).find(
-		(element) => element.tag === 'select',
+		(element) => element.id === 'devradar-follow-tracking-start',
 	);
 	if (!trackingStart) throw new Error('expected tracking-start select');
 	trackingStart.value = 'from-date';
@@ -243,10 +278,218 @@ const ordinaryMalformed = {
 };
 
 describe('DevRadarSettingTab declarative settings UI', () => {
+	it.each(['declarative', 'imperative'] as const)(
+		'persists each automatic preference change through the %s presentation',
+		async (presentation) => {
+			const emptySettings = createEmptySettingsV4();
+			const settings = {
+				...emptySettings,
+				automaticSync: {
+					...emptySettings.automaticSync,
+					periodicSyncEnabled: true,
+					periodicSyncIntervalMinutes: 120 as const,
+				},
+			};
+			const view = tabFor({ kind: 'ready', settings });
+			if (presentation === 'imperative') view.tab.display();
+
+			const startup = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			startup.checked = true;
+			startup.emit('change');
+			await Promise.resolve();
+
+			const periodic = automaticControl(
+				view,
+				presentation,
+				'devradar-periodic-sync',
+			);
+			periodic.checked = false;
+			periodic.emit('change');
+			await Promise.resolve();
+
+			const interval = automaticControl(
+				view,
+				presentation,
+				'devradar-periodic-sync-interval',
+			);
+			expect(interval.value).toBe('120');
+			interval.value = '240';
+			interval.emit('change');
+			await Promise.resolve();
+
+			const notice = automaticControl(
+				view,
+				presentation,
+				'devradar-automatic-notice-preference',
+			);
+			notice.value = 'all-results';
+			notice.emit('change');
+			await Promise.resolve();
+
+			expect(view.saveAutomaticPreferences.mock.calls).toEqual([
+				[{ syncOnStartup: true }],
+				[{ periodicSyncEnabled: false }],
+				[{ periodicSyncIntervalMinutes: 240 }],
+				[{ noticePreference: 'all-results' }],
+			]);
+		},
+	);
+
+	it.each(['declarative', 'imperative'] as const)(
+		'blocks overlapping automatic preference saves and displays committed state in the %s presentation',
+		async (presentation) => {
+			let resolveSave!: (
+				result: Awaited<
+					ReturnType<SettingsTabHost['saveAutomaticPreferences']>
+				>,
+			) => void;
+			const view = tabFor(readyEmpty);
+			view.saveAutomaticPreferences.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveSave = resolve;
+					}),
+			);
+			if (presentation === 'imperative') view.tab.display();
+
+			const startup = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			startup.checked = true;
+			startup.emit('change');
+			await Promise.resolve();
+			const pendingControl = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			expect(pendingControl.disabled).toBe(true);
+			pendingControl.checked = false;
+			pendingControl.emit('change');
+			expect(view.saveAutomaticPreferences).toHaveBeenCalledTimes(1);
+
+			const emptySettings = createEmptySettingsV4();
+			const committedSettings = {
+				...emptySettings,
+				automaticSync: {
+					...emptySettings.automaticSync,
+					syncOnStartup: true,
+				},
+			};
+			view.setState({ kind: 'ready', settings: committedSettings });
+			resolveSave({ kind: 'saved', settings: committedSettings });
+			await Promise.resolve();
+			await Promise.resolve();
+
+			const committedControl = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			expect(committedControl.checked).toBe(true);
+			expect(committedControl.disabled).toBe(false);
+		},
+	);
+
+	it.each(['declarative', 'imperative'] as const)(
+		'recovers after an automatic preference write failure in the %s presentation',
+		async (presentation) => {
+			let resolveSave!: (
+				result: Awaited<
+					ReturnType<SettingsTabHost['saveAutomaticPreferences']>
+				>,
+			) => void;
+			const view = tabFor(readyEmpty);
+			view.saveAutomaticPreferences.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveSave = resolve;
+					}),
+			);
+			if (presentation === 'imperative') view.tab.display();
+
+			const startup = automaticControl(
+				view,
+				presentation,
+				'devradar-sync-on-startup',
+			);
+			startup.checked = true;
+			startup.emit('change');
+			view.setState({
+				kind: 'recovery',
+				diagnostic: { kind: 'write-failure' },
+			});
+			resolveSave({ kind: 'write-failure' });
+			await Promise.resolve();
+			await Promise.resolve();
+
+			if (presentation === 'imperative') {
+				expect(
+					allElements(view.root)
+						.map((element) => element.text)
+						.join('\n'),
+				).toContain('Settings need attention.');
+			} else {
+				expect(
+					flattenDefinitions(getSettingDefinitions(view.tab)).some(
+						(row) => row.name === 'Settings recovery details',
+					),
+				).toBe(true);
+			}
+		},
+	);
+
+	it('exposes accessible searchable automatic preferences and saves only user changes', async () => {
+		const view = tabFor({
+			kind: 'ready',
+			settings: createEmptySettingsV4(),
+		});
+		const rows = flattenDefinitions(getSettingDefinitions(view.tab));
+		for (const name of [
+			'Sync on startup',
+			'Periodic Sync All',
+			'Periodic sync interval',
+			'Automatic notice preference',
+		])
+			expect(rows.find((row) => row.name === name)?.searchable).not.toBe(
+				false,
+			);
+
+		const startup = allElements(
+			renderedDefinition(view.tab, 'Sync on startup', rows),
+		).find((element) => element.id === 'devradar-sync-on-startup');
+		expect(startup?.type).toBe('checkbox');
+		expect(startup?.checked).toBe(false);
+		if (!startup) throw new Error('expected startup preference control');
+		startup.checked = true;
+		startup.emit('change');
+		await Promise.resolve();
+		expect(view.saveAutomaticPreferences.mock.calls).toEqual([
+			[{ syncOnStartup: true }],
+		]);
+
+		const interval = allElements(
+			renderedDefinition(view.tab, 'Periodic sync interval', rows),
+		).find((element) => element.id === 'devradar-periodic-sync-interval');
+		expect(interval?.value).toBe('60');
+		expect(interval?.children.map((element) => element.text)).toEqual([
+			'30 minutes',
+			'1 hour',
+			'2 hours',
+			'4 hours',
+		]);
+	});
+
 	it('shows opt-in review and comment filters unchecked for fresh settings', () => {
 		const view = tabFor({
 			kind: 'ready',
-			settings: createEmptySettingsV3(),
+			settings: createEmptySettingsV4(),
 		});
 		const rows = flattenDefinitions(getSettingDefinitions(view.tab));
 
@@ -270,7 +513,8 @@ describe('DevRadarSettingTab declarative settings UI', () => {
 		const view = tabFor({
 			kind: 'ready',
 			settings: {
-				schemaVersion: 3,
+				schemaVersion: 4,
+				automaticSync: createDefaultAutomaticSyncSettings(),
 				enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 				followedPeople: [
 					{
@@ -364,7 +608,8 @@ describe('DevRadarSettingTab declarative settings UI', () => {
 		const view = tabFor({
 			kind: 'ready',
 			settings: {
-				schemaVersion: 3,
+				schemaVersion: 4,
+				automaticSync: createDefaultAutomaticSyncSettings(),
 				enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 				followedPeople: [
 					{
@@ -478,7 +723,8 @@ describe('DevRadarSettingTab declarative settings UI', () => {
 		const view = tabFor({
 			kind: 'ready',
 			settings: {
-				schemaVersion: 3,
+				schemaVersion: 4,
+				automaticSync: createDefaultAutomaticSyncSettings(),
 				enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 				followedPeople: [
 					{
@@ -731,7 +977,7 @@ describe('DevRadarSettingTab declarative settings UI', () => {
 			).find((element) => element.type === 'checkbox')?.disabled,
 		).toBe(true);
 
-		releaseSave({ kind: 'saved', settings: createEmptySettingsV3() });
+		releaseSave({ kind: 'saved', settings: createEmptySettingsV4() });
 		await pendingSave;
 	});
 });
@@ -1111,6 +1357,10 @@ describe('DevRadarSettingTab recovery UI', () => {
 				kind: 'saved' as const,
 				settings: readyEmpty.settings,
 			})),
+			saveAutomaticPreferences: vi.fn(async () => ({
+				kind: 'saved' as const,
+				settings: createEmptySettingsV4(),
+			})),
 		};
 		const tab = new DevRadarSettingTab({} as never, {} as never, host);
 		const root = new FakeElement();
@@ -1183,7 +1433,8 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 			const view = tabFor({
 				kind: 'ready',
 				settings: {
-					schemaVersion: 3,
+					schemaVersion: 4,
+					automaticSync: createDefaultAutomaticSyncSettings(),
 					enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 					followedPeople: [
 						{
@@ -1241,31 +1492,22 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 		expect(text).toContain('Note destination');
 		expect(text).toContain('Tracking start');
 		expect(text).toContain('No followed people yet.');
-		expect(
-			elements.filter((element) => element.tag === 'option'),
-		).toHaveLength(3);
-		expect(
-			elements
-				.filter((element) => element.tag === 'option')
-				.map((element) => element.text),
-		).toEqual(['Now', 'Available recent activity', 'Date & time']);
+		expect(text).toContain('Automated synchronization');
+		expect(text).toContain('rate limits and polling limits still apply.');
+		expect(text).toContain(
+			'On Obsidian Mobile, automatic sync settings cannot be enabled.',
+		);
+		const trackingStart = elements.find(
+			(element) => element.id === 'devradar-follow-tracking-start',
+		);
+		expect(trackingStart?.children.map((element) => element.text)).toEqual([
+			'Now',
+			'Available recent activity',
+			'Date & time',
+		]);
 		expect(
 			elements.filter((element) => element.tag === 'input'),
-		).toHaveLength(7);
-		expect(
-			elements
-				.filter((element) => element.tag === 'label')
-				.map((element) => element.htmlFor),
-		).toEqual([
-			'devradar-activity-family-push',
-			'devradar-activity-family-pull-request',
-			'devradar-activity-family-pull-request-review',
-			'devradar-activity-family-issue',
-			'devradar-activity-family-comment',
-			'devradar-follow-username',
-			'devradar-follow-note-path',
-			'devradar-follow-tracking-start',
-		]);
+		).toHaveLength(9);
 		expect(
 			elements
 				.filter(
@@ -1274,6 +1516,10 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 				)
 				.map((element) => element.id),
 		).toEqual([
+			'devradar-sync-on-startup',
+			'devradar-periodic-sync',
+			'devradar-periodic-sync-interval',
+			'devradar-automatic-notice-preference',
 			'devradar-activity-family-push',
 			'devradar-activity-family-pull-request',
 			'devradar-activity-family-pull-request-review',
@@ -1383,7 +1629,7 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 		pendingIssue!.emit('change');
 		expect(pendingIssue!.disabled).toBe(true);
 
-		release({ kind: 'saved', settings: createEmptySettingsV3() });
+		release({ kind: 'saved', settings: createEmptySettingsV4() });
 		await pending;
 	});
 
@@ -1391,7 +1637,8 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 		const view = tabFor({
 			kind: 'ready',
 			settings: {
-				schemaVersion: 3,
+				schemaVersion: 4,
+				automaticSync: createDefaultAutomaticSyncSettings(),
 				enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 				followedPeople: [
 					{
@@ -1429,7 +1676,8 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 		const view = tabFor({
 			kind: 'ready',
 			settings: {
-				schemaVersion: 3,
+				schemaVersion: 4,
+				automaticSync: createDefaultAutomaticSyncSettings(),
 				enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 				followedPeople: [
 					{
@@ -1462,7 +1710,8 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 		const view = tabFor({
 			kind: 'ready',
 			settings: {
-				schemaVersion: 3,
+				schemaVersion: 4,
+				automaticSync: createDefaultAutomaticSyncSettings(),
 				enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 				followedPeople: [
 					{
@@ -1518,7 +1767,8 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 			const view = tabFor({
 				kind: 'ready',
 				settings: {
-					schemaVersion: 3,
+					schemaVersion: 4,
+					automaticSync: createDefaultAutomaticSyncSettings(),
 					enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 					followedPeople: [
 						{
@@ -1605,7 +1855,8 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 			const view = tabFor({
 				kind: 'ready',
 				settings: {
-					schemaVersion: 3,
+					schemaVersion: 4,
+					automaticSync: createDefaultAutomaticSyncSettings(),
 					enabledActivityFamilies: [...ACTIVITY_FAMILIES],
 					followedPeople: [
 						{
@@ -1945,6 +2196,10 @@ describe('DevRadarSettingTab ready Follow UI', () => {
 			saveActivityFamilies: vi.fn(async () => ({
 				kind: 'saved' as const,
 				settings: readyEmpty.settings,
+			})),
+			saveAutomaticPreferences: vi.fn(async () => ({
+				kind: 'saved' as const,
+				settings: createEmptySettingsV4(),
 			})),
 		};
 		const tab = new DevRadarSettingTab({} as never, {} as never, host);
