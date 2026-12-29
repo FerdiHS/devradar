@@ -350,6 +350,8 @@ describe('schema-v4 automatic settings validation', () => {
 				nextPermittedAt: '2026-08-19T12:00:00.000Z',
 			},
 		};
+		const missingUnattemptedCount = { ...baseStatus };
+		Reflect.deleteProperty(missingUnattemptedCount, 'unattemptedCount');
 		expect(
 			validatePersistedSettingsV4(
 				validSettingsV4({ lastAutomaticSync: baseStatus }),
@@ -360,7 +362,7 @@ describe('schema-v4 automatic settings validation', () => {
 			{ ...baseStatus, triggerSequence: Number.MAX_SAFE_INTEGER + 1 },
 			{ ...baseStatus, skippedCount: -1 },
 			{ ...baseStatus, conditions: [] },
-			{ ...baseStatus, unattemptedCount: undefined },
+			missingUnattemptedCount,
 			{
 				...baseStatus,
 				stop: { kind: 'provider-rate-limit', skippedCount: 2 },
@@ -424,6 +426,32 @@ describe('schema-v4 automatic settings validation', () => {
 				NOW,
 			),
 		).toMatchObject({ ok: false });
+	});
+
+	it('does not classify a provider-wide failure as a person failure', () => {
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						observedAt: NOW,
+						triggerSequence: 1,
+						trigger: 'periodic',
+						result: 'failed',
+						updatedCount: 0,
+						unchangedCount: 0,
+						failedCount: 1,
+						skippedCount: 0,
+						unattemptedCount: 0,
+						stop: {
+							kind: 'provider-rate-limit',
+							skippedCount: 0,
+						},
+						conditions: ['provider-rate-limit'],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
 	});
 
 	it('rejects malformed and future V4 settings without repairing them', () => {

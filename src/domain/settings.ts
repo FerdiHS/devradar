@@ -1256,7 +1256,16 @@ function validateStatusConsistency(
 		!conditions.includes('settings-recovery')
 	)
 		return bad();
-	if (conditions.includes('person-failure') !== failedCount > 0) return bad();
+	const providerFailure =
+		conditions.includes('provider-rate-limit') ||
+		conditions.includes('provider-incompatibility');
+	if (
+		(conditions.includes('person-failure') && failedCount === 0) ||
+		(failedCount > 0 &&
+			!providerFailure &&
+			!conditions.includes('person-failure'))
+	)
+		return bad();
 	if (
 		conditions.includes('provider-rate-limit') &&
 		stop?.kind === 'provider-incompatibility'
