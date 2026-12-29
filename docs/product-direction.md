@@ -37,7 +37,10 @@ The MVP workflow is:
 4. Configure one global selection from the implemented activity subset of
    Pushes, Pull requests, Pull-request reviews, Issues, and Comments; any
    subset, including none, is valid.
-5. Manually run either **Sync all followed people** or **Sync one person**.
+5. Run **Sync all followed people** or **Sync one person** manually. The v0.5.0
+   automation contract also permits opt-in **Sync on startup** and periodic Sync
+   All while Obsidian Desktop is running; see
+   [automated synchronization](automatic-sync.md).
    Issue [#121](https://github.com/FerdiHS/devradar/issues/121) applies the
    global activity selection to Sync One, and Issue
    [#122](https://github.com/FerdiHS/devradar/issues/122) adds sequential
@@ -50,7 +53,10 @@ The MVP workflow is:
 7. Write new activity into a DevRadar-managed section of the selected note.
 8. Report updates, unchanged people, rate-limit information where relevant, and partial failures.
 
-Manual synchronisation is required for the MVP. Startup, scheduled, and real-time synchronisation are excluded.
+Manual synchronisation remains available. Startup and periodic synchronisation
+are included only within the approved v0.5.0 contract in
+[`automatic-sync.md`](automatic-sync.md). Real-time synchronisation and
+external background execution remain excluded.
 
 ## Followed-person model and lifecycle
 
@@ -214,8 +220,6 @@ The initial MVP does not include:
 - organisation tracking;
 - private GitHub activity;
 - GitHub authentication;
-- startup synchronisation;
-- scheduled synchronisation;
 - real-time synchronisation or alerts;
 - AI summaries or behavioural conclusions;
 - scoring or ranking;
@@ -229,19 +233,25 @@ The initial MVP does not include:
 - automated publication;
 - monetisation features.
 
-Repositories, organisations, authentication, scheduling, and additional clients require separate validation and later issues.
+Repositories, organisations, authentication, real-time synchronization, and
+additional clients require separate validation and later issues. Startup and
+periodic Sync All are governed only by the v0.5.0 automated synchronization
+specification.
 
 ## Follow-up specifications
 
 The product contract remains authoritative for product scope and boundaries.
-The following focused specifications now define the previously deferred
-contracts without changing those product decisions:
+The following focused specifications define details for the approved product
+scope; automated synchronization supersedes only the startup and periodic
+exclusion described above:
 
 - [activity catalogue and GitHub event mapping](activity.md);
 - [person-note and managed-section format](person-note.md);
 - [followed-person settings and lifecycle](settings.md);
 - [synchronization state, deduplication, and idempotency](sync.md);
-- [GitHub retrieval, pagination, rate limits, and failures](github.md).
+- [GitHub retrieval, pagination, rate limits, and failures](github.md);
+- [automated startup and periodic synchronization](automatic-sync.md), which
+  supersedes only the startup and periodic exclusions for v0.5.0.
 
 The [MVP architecture](architecture.md) defines the current technical
 integration boundaries without changing this product contract or its scope.

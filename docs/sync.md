@@ -4,13 +4,17 @@ This document resolves synchronization state, deduplication, idempotency, and
 failure behavior for
 [Issue #63](https://github.com/FerdiHS/devradar/issues/63). It defines
 behavior only; it does not implement Sync One, Sync All, GitHub retrieval, or
-note mutation.
+note mutation. Startup and periodic trigger behavior is defined by the
+[automated synchronization specification](automatic-sync.md), which reuses
+the Sync All application use case and mutation boundary described here.
 
 ## State ownership and shape
 
-Synchronization and provider metadata are plugin-owned internal state inside
-an active followed-person record. It is not a second user-editable settings
-file and is never rendered as hidden Markdown metadata.
+Per-person synchronization and provider metadata are plugin-owned internal
+state inside an active followed-person record. Automatic-sync settings and its
+latest aggregate status are top-level schema-v4 plugin data, as defined by
+[`automatic-sync.md`](automatic-sync.md). Neither adds a second user-editable
+settings file or hidden Markdown metadata.
 
 The canonical state shape is:
 
@@ -263,6 +267,12 @@ with the global activity selection. Issue
 [#122](https://github.com/FerdiHS/devradar/issues/122) adds the manual Sync All
 command over the same selection and mutation boundary.
 
+The v0.5.0 automatic trigger coordinator calls this same Sync All use case.
+It does not add a provider or note-writing path. Automatic busy/configuration
+skips and status reporting are specified in
+[`automatic-sync.md`](automatic-sync.md); all person commit, provider-policy,
+and partial-failure rules above remain authoritative.
+
 ## Retry and provider boundary
 
 Correctness does not depend on retries. Retry timing, rate-limit classification,
@@ -344,7 +354,8 @@ This specification does not implement or redefine:
 - activity Markdown formatting or managed markers owned by
   [`person-note.md`](person-note.md);
 - detailed GitHub error messages, rate-limit UX, retry delays, or algorithms;
-- startup, scheduled, or real-time synchronization;
+- real-time synchronization. Startup and periodic synchronization are defined
+  by [`automatic-sync.md`](automatic-sync.md);
 - webhooks, authentication, private activity, repository tracking, or
   organization tracking;
 - concurrent GitHub requests, persistent lock files, distributed locks, or
