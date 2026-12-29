@@ -498,6 +498,45 @@ describe('schema-v4 automatic settings validation', () => {
 		).toMatchObject({ ok: true });
 	});
 
+	it('requires person-failure when aggregate failures exceed one provider failure', () => {
+		const status = {
+			observedAt: NOW,
+			triggerSequence: 1,
+			trigger: 'periodic',
+			result: 'failed',
+			updatedCount: 0,
+			unchangedCount: 0,
+			failedCount: 2,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			stop: {
+				kind: 'provider-incompatibility',
+				skippedCount: 0,
+			},
+			conditions: ['provider-incompatibility'],
+		};
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({ lastAutomaticSync: status }),
+				NOW,
+			),
+		).toMatchObject({ ok: false });
+		expect(
+			validatePersistedSettingsV4(
+				validSettingsV4({
+					lastAutomaticSync: {
+						...status,
+						conditions: [
+							'person-failure',
+							'provider-incompatibility',
+						],
+					},
+				}),
+				NOW,
+			),
+		).toMatchObject({ ok: true });
+	});
+
 	it('rejects malformed and future V4 settings without repairing them', () => {
 		const valid = validSettingsV4();
 		expect(
