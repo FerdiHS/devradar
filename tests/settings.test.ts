@@ -485,8 +485,12 @@ describe('schema-v4 automatic settings validation', () => {
 						stop: {
 							kind: 'provider-incompatibility',
 							skippedCount: 0,
+							nextPermittedAt: '2026-08-21T12:00:00.000Z',
 						},
-						conditions: ['provider-incompatibility'],
+						conditions: [
+							'provider-incompatibility',
+							'provider-rate-limit',
+						],
 					},
 				}),
 				NOW,

@@ -1267,11 +1267,6 @@ function validateStatusConsistency(
 	)
 		return bad();
 	if (
-		conditions.includes('provider-rate-limit') &&
-		stop?.kind === 'provider-incompatibility'
-	)
-		return bad();
-	if (
 		stop?.kind === 'provider-policy' ||
 		stop?.kind === 'provider-rate-limit' ||
 		stop?.kind === 'provider-incompatibility'
@@ -1302,7 +1297,11 @@ function validateStatusConsistency(
 	if (
 		stop?.nextPermittedAt !== undefined &&
 		stop.kind !== 'provider-policy' &&
-		stop.kind !== 'provider-rate-limit'
+		stop.kind !== 'provider-rate-limit' &&
+		!(
+			stop.kind === 'provider-incompatibility' &&
+			conditions.includes('provider-rate-limit')
+		)
 	)
 		return bad();
 	if (
