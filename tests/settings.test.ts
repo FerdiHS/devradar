@@ -2222,6 +2222,55 @@ describe('SettingsApplication candidate saves', () => {
 		]);
 	});
 
+	it('ignores stale status fields on a wider preference change object', async () => {
+		const currentStatus = {
+			observedAt: NOW,
+			triggerSequence: 2,
+			trigger: 'periodic' as const,
+			result: 'updated' as const,
+			updatedCount: 1,
+			unchangedCount: 0,
+			failedCount: 0,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			conditions: [],
+		};
+		const initial: DevRadarSettingsV4 = {
+			...createEmptySettingsV4(),
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				lastAutomaticSync: currentStatus,
+				reportedUnresolvedConditions: ['person-failure'],
+			},
+		};
+		let saved: DevRadarSettingsV4 | undefined;
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				saved = value as DevRadarSettingsV4;
+				return { kind: 'saved', settings: saved };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const widerChange = {
+			syncOnStartup: true,
+			lastAutomaticSync: { ...currentStatus, triggerSequence: 1 },
+			reportedUnresolvedConditions: [],
+		};
+		await settings.saveAutomaticPreferences(widerChange);
+
+		expect(saved?.automaticSync).toEqual({
+			...initial.automaticSync,
+			syncOnStartup: true,
+		});
+	});
+
 	it('merges overlapping automatic preference changes in the shared mutation guard', async () => {
 		const initial = createEmptySettingsV4();
 		const saved: DevRadarSettingsV4[] = [];

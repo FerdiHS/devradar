@@ -168,7 +168,21 @@ export class SettingsApplication implements SettingsAuthority {
 				...this.settingsState.settings,
 				automaticSync: {
 					...current,
-					...change,
+					...(change.syncOnStartup === undefined
+						? {}
+						: { syncOnStartup: change.syncOnStartup }),
+					...(change.periodicSyncEnabled === undefined
+						? {}
+						: { periodicSyncEnabled: change.periodicSyncEnabled }),
+					...(change.periodicSyncIntervalMinutes === undefined
+						? {}
+						: {
+								periodicSyncIntervalMinutes:
+									change.periodicSyncIntervalMinutes,
+							}),
+					...(change.noticePreference === undefined
+						? {}
+						: { noticePreference: change.noticePreference }),
 					...(noticeChanged
 						? { reportedUnresolvedConditions: [] }
 						: {}),
