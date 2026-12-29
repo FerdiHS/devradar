@@ -2179,6 +2179,61 @@ describe('SettingsApplication candidate saves', () => {
 		]);
 	});
 
+	it('merges overlapping automatic preference changes in the shared mutation guard', async () => {
+		const initial = createEmptySettingsV4();
+		const saved: DevRadarSettingsV4[] = [];
+		let signalFirstSave!: () => void;
+		let releaseFirstSave!: () => void;
+		const firstSaveStarted = new Promise<void>((resolve) => {
+			signalFirstSave = resolve;
+		});
+		const firstSaveBlocked = new Promise<void>((resolve) => {
+			releaseFirstSave = resolve;
+		});
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				const candidate = value as DevRadarSettingsV4;
+				saved.push(candidate);
+				if (saved.length === 1) {
+					signalFirstSave();
+					await firstSaveBlocked;
+				}
+				return { kind: 'saved', settings: candidate };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const startupSave = settings.saveAutomaticPreferences({
+			syncOnStartup: true,
+		});
+		await firstSaveStarted;
+		const periodicSave = settings.saveAutomaticPreferences({
+			periodicSyncEnabled: true,
+		});
+		await Promise.resolve();
+		expect(saved).toHaveLength(1);
+		releaseFirstSave();
+		await Promise.all([startupSave, periodicSave]);
+
+		expect(saved.map((candidate) => candidate.automaticSync)).toEqual([
+			{
+				...initial.automaticSync,
+				syncOnStartup: true,
+			},
+			{
+				...initial.automaticSync,
+				syncOnStartup: true,
+				periodicSyncEnabled: true,
+			},
+		]);
+	});
+
 	it('does not publish automatic preferences when persistence fails', async () => {
 		const initial = createEmptySettingsV4();
 		const persistence: SettingsPersistence = {
