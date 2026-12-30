@@ -4,7 +4,9 @@ import {
 	mapSyncAllResultToStatus,
 } from '../src/application/automatic-sync';
 import { createApplicationMutationGuard } from '../src/application/mutation-guard';
+import { SyncAllApplication } from '../src/application/sync-all';
 import { SyncOneApplication } from '../src/application/sync-one';
+import { SyncPersonExecutor } from '../src/application/sync-person';
 import {
 	SettingsApplication,
 	type SettingsPersistence,
@@ -12,6 +14,7 @@ import {
 import type { SyncAllResult } from '../src/application/sync-all';
 import {
 	createEmptySettingsV4,
+	createEmptyPersonSyncState,
 	type CanonicalPluginTimestamp,
 	type AutomaticSyncResultStatus,
 	type DevRadarSettingsV4,
@@ -277,10 +280,21 @@ describe('automatic sync coordination', () => {
 	});
 
 	it('keeps a newer busy status when an older automatic save completes', async () => {
-		const initial = readySettings({
-			syncOnStartup: true,
-			periodicSyncEnabled: true,
-		});
+		const initial: DevRadarSettingsV4 = {
+			...readySettings({
+				syncOnStartup: true,
+				periodicSyncEnabled: true,
+			}),
+			followedPeople: [
+				{
+					username: 'octocat',
+					githubAccountId: '42',
+					notePath: 'People/octocat.md',
+					trackingStart: { mode: 'available-recent' },
+					syncState: createEmptyPersonSyncState(),
+				},
+			],
+		};
 		let releaseOlderSave!: () => void;
 		const olderSave = new Promise<void>((resolve) => {
 			releaseOlderSave = resolve;
@@ -326,9 +340,30 @@ describe('automatic sync coordination', () => {
 			mutationGuard,
 		);
 		await settings.load();
+		const executor = new SyncPersonExecutor({
+			settings,
+			github: {
+				retrieveEvents: async () => ({
+					kind: 'provider-failure',
+					requestAttempted: true,
+					failure: { category: 'api-version' },
+					policy: {},
+				}),
+			},
+			notes: {} as never,
+			now: () => NOW,
+			isSupportedPlatform: () => true,
+		});
+		const syncAll = new SyncAllApplication({
+			settings,
+			executor,
+			mutationGuard,
+			now: () => NOW,
+			isSupportedPlatform: () => true,
+		});
 		const coordinator = new AutomaticSyncCoordinator({
 			settings,
-			syncAll: { syncAllWithinMutation: async () => ({ kind: 'empty' }) },
+			syncAll,
 			mutationGuard,
 			lifecycle: { isCurrent: () => true },
 			now: () => NOW,
@@ -361,7 +396,7 @@ describe('automatic sync coordination', () => {
 			persisted.map(
 				(item) => item.automaticSync.lastAutomaticSync?.triggerSequence,
 			),
-		).toEqual([1, 2]);
+		).toEqual([undefined, 2]);
 	});
 
 	it('returns empty as a persisted non-attempt and resolves aggregate person failure', async () => {
