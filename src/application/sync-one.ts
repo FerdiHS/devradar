@@ -67,7 +67,12 @@ export class SyncOneApplication {
 							if (
 								saved &&
 								saved.kind !== 'saved' &&
-								saved.kind !== 'internal-failure'
+								!(
+									saved.kind === 'internal-failure' &&
+									execution.result.kind === 'failed' &&
+									execution.result.reason ===
+										'settings-not-ready'
+								)
 							)
 								return {
 									kind: 'condition-tracking-failure' as const,

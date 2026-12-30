@@ -425,6 +425,24 @@ describe('Sync One application', () => {
 		expect(fakes.notes.process).toHaveBeenCalledOnce();
 	});
 
+	it('reports an internal condition tracking failure after successful sync', async () => {
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')]),
+		);
+		fakes.applyResolvedConditionsWithinMutation.mockResolvedValue({
+			kind: 'internal-failure',
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		expect(
+			await application.syncOne({ githubAccountId: '583231' }),
+		).toEqual({
+			kind: 'condition-tracking-failure',
+			result: { kind: 'updated' },
+		});
+	});
+
 	it('does not clear rate-limit condition when a manual response sets a future boundary', async () => {
 		const value = settings({
 			automaticSync: {
@@ -1347,7 +1365,10 @@ describe('Sync One application', () => {
 
 		const first = await application.syncOne({ githubAccountId: '583231' });
 
-		expect(first).toEqual({ kind: 'failed', reason: 'persistence' });
+		expect(first).toEqual({
+			kind: 'condition-tracking-failure',
+			result: { kind: 'failed', reason: 'persistence' },
+		});
 		expect(noteMarkdown).toContain(renderActivityEntry(firstActivity));
 		expect(noteMarkdown).not.toContain(
 			renderActivityEntry(recoveredActivity),

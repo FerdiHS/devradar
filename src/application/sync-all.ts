@@ -118,11 +118,7 @@ export class SyncAllApplication {
 								await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
 									resolved,
 								);
-							if (
-								saved &&
-								saved.kind !== 'saved' &&
-								saved.kind !== 'internal-failure'
-							)
+							if (saved && saved.kind !== 'saved')
 								return {
 									...result,
 									conditionTrackingFailure: true as const,
