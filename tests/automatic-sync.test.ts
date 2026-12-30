@@ -54,7 +54,11 @@ function statusPatch(
 	};
 }
 
-function applicationFor(result: SyncAllResult, initial = readySettings()) {
+function applicationFor(
+	result: SyncAllResult,
+	initial = readySettings(),
+	lifecycle: { isCurrent: () => boolean } = { isCurrent: () => true },
+) {
 	const saved: DevRadarSettingsV4[] = [];
 	const persistence: SettingsPersistence = {
 		load: async () => ({
@@ -73,9 +77,9 @@ function applicationFor(result: SyncAllResult, initial = readySettings()) {
 		persistence,
 		() => true,
 		mutationGuard,
+		lifecycle,
 	);
 	const syncAll = { syncAllWithinMutation: vi.fn(async () => result) };
-	const lifecycle = { isCurrent: () => true };
 	const coordinator = new AutomaticSyncCoordinator({
 		settings,
 		syncAll,
@@ -277,7 +281,10 @@ describe('automatic sync coordination', () => {
 			throw new Error('expected an attempted automatic sync');
 		expect(first.newConditions).toEqual(['provider-rate-limit']);
 		expect(
-			await view.settings.recordAutomaticNoticeShown(first.newConditions),
+			await view.settings.recordAutomaticNoticeShown(
+				first.noticeGeneration,
+				first.newConditions,
+			),
 		).toMatchObject({ kind: 'saved' });
 
 		const repeated = await view.coordinator.trigger('startup');
@@ -292,6 +299,95 @@ describe('automatic sync coordination', () => {
 				? state.settings.automaticSync.reportedUnresolvedConditions
 				: [],
 		).toEqual(['provider-rate-limit']);
+	});
+
+	it('ignores a notice acknowledgement after its condition state changes', async () => {
+		for (const change of ['preference', 'resolution'] as const) {
+			const view = applicationFor(
+				{
+					kind: 'completed',
+					outcomes: [
+						{
+							username: 'octocat',
+							result: { kind: 'updated' },
+							providerObservation: {
+								requestAttempted: true,
+								policyValid: true,
+								observedAt: CANONICAL_NOW,
+								policy: { rateLimitNotBefore: RATE_LIMIT },
+							},
+						},
+					],
+				},
+				readySettings({ syncOnStartup: true }),
+			);
+			await view.settings.load();
+			const first = await view.coordinator.trigger('startup');
+			if (first.kind !== 'attempted')
+				throw new Error('expected an attempted automatic sync');
+
+			if (change === 'preference')
+				await view.settings.saveAutomaticPreferences({
+					noticePreference: 'all-results',
+				});
+			else
+				await view.settings.applyResolvedConditionsWithinMutation([
+					'provider-rate-limit',
+				]);
+
+			await view.settings.recordAutomaticNoticeShown(
+				first.noticeGeneration,
+				first.newConditions,
+			);
+
+			const state = view.settings.getSettingsState();
+			expect(
+				state.kind === 'ready'
+					? state.settings.automaticSync.reportedUnresolvedConditions
+					: [],
+			).toEqual([]);
+		}
+	});
+
+	it('ignores a notice acknowledgement from an unloaded plugin', async () => {
+		let current = true;
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+			{ isCurrent: () => current },
+		);
+		await view.settings.load();
+		const result = await view.coordinator.trigger('startup');
+		if (result.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		current = false;
+		await expect(
+			view.settings.recordAutomaticNoticeShown(
+				result.noticeGeneration,
+				result.newConditions,
+			),
+		).resolves.toMatchObject({ kind: 'internal-failure' });
+		expect(view.settings.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				automaticSync: { reportedUnresolvedConditions: [] },
+			},
+		});
 	});
 
 	it('records global policy-only skips with a boundary and no warning condition', () => {

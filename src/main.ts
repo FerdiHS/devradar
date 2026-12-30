@@ -135,6 +135,7 @@ export default class DevRadarPlugin extends Plugin {
 			Platform.isMobile ? undefined : this.persistence,
 			(message) => window.confirm(message),
 			mutationGuard,
+			lifecycle,
 		);
 		this.providerPolicyRecoveryApplication =
 			new ProviderPolicyRecoveryApplication(
@@ -323,9 +324,13 @@ export default class DevRadarPlugin extends Plugin {
 	}
 
 	async recordAutomaticNoticeShown(
+		generation: number,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<import('./application/settings').SettingsSaveResult> {
-		return this.settingsApplication.recordAutomaticNoticeShown(conditions);
+		return this.settingsApplication.recordAutomaticNoticeShown(
+			generation,
+			conditions,
+		);
 	}
 
 	private startSyncOne(): void {

@@ -64,6 +64,7 @@ export type SettingsApplicationHost = {
 };
 
 export type SettingsAuthority = SettingsApplicationHost & {
+	getAutomaticNoticeGeneration(): number;
 	saveCandidate(candidate: DevRadarSettingsV4): Promise<SettingsSaveResult>;
 	saveCandidateWithinMutation(
 		candidate: DevRadarSettingsV4,
@@ -82,6 +83,10 @@ export type SettingsAuthority = SettingsApplicationHost & {
 		update: AutomaticSyncUpdate,
 	): Promise<SettingsSaveResult>;
 	applyResolvedConditionsWithinMutation(
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<SettingsSaveResult>;
+	recordAutomaticNoticeShown(
+		generation: number,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult>;
 	updateAutomaticStatusInMemory(status: AutomaticSyncResultStatus): void;
@@ -118,11 +123,13 @@ export class SettingsApplication implements SettingsAuthority {
 		diagnostic: { kind: 'unsupported-platform' },
 	};
 	private recoveryAction?: Promise<void>;
+	private automaticNoticeGeneration = 0;
 
 	constructor(
 		private readonly persistence: SettingsPersistence | undefined,
 		private readonly confirmReset: (message: string) => boolean,
 		private readonly mutationGuard: ApplicationMutationGuard,
+		private readonly lifecycle?: Readonly<{ isCurrent: () => boolean }>,
 	) {}
 
 	async load(): Promise<void> {
@@ -135,6 +142,10 @@ export class SettingsApplication implements SettingsAuthority {
 
 	getSettingsState(): SettingsRuntimeState {
 		return this.settingsState;
+	}
+
+	getAutomaticNoticeGeneration(): number {
+		return this.automaticNoticeGeneration;
 	}
 
 	async saveCandidate(
@@ -171,6 +182,14 @@ export class SettingsApplication implements SettingsAuthority {
 								},
 							}
 						: result.settings;
+				if (
+					current.kind === 'ready' &&
+					automaticNoticeStateChanged(
+						current.settings.automaticSync,
+						settings.automaticSync,
+					)
+				)
+					this.automaticNoticeGeneration += 1;
 				this.settingsState = { kind: 'ready', settings };
 				return settings === result.settings
 					? result
@@ -290,6 +309,7 @@ export class SettingsApplication implements SettingsAuthority {
 	): Promise<SettingsSaveResult> {
 		if (this.settingsState.kind !== 'ready')
 			return { kind: 'internal-failure' };
+		if (conditions.length > 0) this.automaticNoticeGeneration += 1;
 		const current = this.settingsState.settings;
 		const resolved = new Set(conditions);
 		const reportedUnresolvedConditions =
@@ -311,12 +331,17 @@ export class SettingsApplication implements SettingsAuthority {
 	}
 
 	async recordAutomaticNoticeShown(
+		generation: number,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult> {
 		return this.mutationGuard.run(async () => {
+			if (this.lifecycle && !this.lifecycle.isCurrent())
+				return { kind: 'internal-failure' };
 			if (this.settingsState.kind !== 'ready')
 				return { kind: 'internal-failure' };
 			const current = this.settingsState.settings;
+			if (generation !== this.automaticNoticeGeneration)
+				return { kind: 'saved', settings: current };
 			const reportedUnresolvedConditions = [
 				...new Set([
 					...current.automaticSync.reportedUnresolvedConditions,
@@ -346,6 +371,13 @@ export class SettingsApplication implements SettingsAuthority {
 			status.triggerSequence
 		)
 			return;
+		if (
+			!sameConditions(
+				automaticSync.lastAutomaticSync?.conditions ?? [],
+				status.conditions,
+			)
+		)
+			this.automaticNoticeGeneration += 1;
 		this.settingsState = {
 			kind: 'ready',
 			settings: {
@@ -401,6 +433,7 @@ export class SettingsApplication implements SettingsAuthority {
 	private async loadWithinMutation(
 		persistence: SettingsPersistence,
 	): Promise<void> {
+		this.automaticNoticeGeneration += 1;
 		try {
 			const result = await persistence.load();
 			if (result.kind !== 'loaded') {
@@ -431,6 +464,33 @@ const RESET_WARNING =
 	'leave all existing notes untouched; make no GitHub requests; and not delete, rename, ' +
 	'move, or overwrite any notes; existing DevRadar activity remains in those notes. ' +
 	'Cancel leaves the persisted settings unchanged.';
+
+function automaticNoticeStateChanged(
+	previous: AutomaticSyncSettingsV1,
+	next: AutomaticSyncSettingsV1,
+): boolean {
+	return (
+		previous.noticePreference !== next.noticePreference ||
+		!sameConditions(
+			previous.reportedUnresolvedConditions,
+			next.reportedUnresolvedConditions,
+		) ||
+		!sameConditions(
+			previous.lastAutomaticSync?.conditions ?? [],
+			next.lastAutomaticSync?.conditions ?? [],
+		)
+	);
+}
+
+function sameConditions(
+	left: readonly AutomaticSyncCondition[],
+	right: readonly AutomaticSyncCondition[],
+): boolean {
+	return (
+		left.length === right.length &&
+		left.every((condition, index) => condition === right[index])
+	);
+}
 
 function toRuntimeState(result: SettingsLoadResult): SettingsRuntimeState {
 	return result.kind === 'loaded'

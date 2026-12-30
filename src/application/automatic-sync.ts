@@ -24,6 +24,7 @@ export type AutomaticTriggerResult =
 			status: AutomaticSyncResultStatus;
 			noticePreference: AutomaticSyncSettingsV1['noticePreference'];
 			newConditions: readonly AutomaticSyncCondition[];
+			noticeGeneration: number;
 	  }>
 	| Readonly<{ kind: 'busy'; status: AutomaticSyncResultStatus }>
 	| Readonly<{
@@ -46,6 +47,7 @@ export type AutomaticSyncDependencies = {
 		SettingsAuthority,
 		| 'getSettingsState'
 		| 'applyAutomaticSyncUpdateWithinMutation'
+		| 'getAutomaticNoticeGeneration'
 		| 'updateAutomaticStatusInMemory'
 	>;
 	readonly syncAll: Pick<SyncAllApplication, 'syncAllWithinMutation'>;
@@ -175,6 +177,8 @@ export class AutomaticSyncCoordinator {
 							newConditions: status.conditions.filter(
 								(condition) => !reported.has(condition),
 							),
+							noticeGeneration:
+								this.dependencies.settings.getAutomaticNoticeGeneration(),
 						};
 					},
 				);
