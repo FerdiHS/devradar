@@ -440,6 +440,21 @@ function showSyncOneResult(result: SyncOneApplicationResult): void {
 		new Notice('A sync is already in progress.');
 		return;
 	}
+	if (result.kind === 'condition-tracking-failure') {
+		const outcome = result.result;
+		const summary =
+			outcome.kind === 'updated'
+				? "updated the person's note"
+				: outcome.kind === 'unchanged'
+					? 'found no changes'
+					: outcome.kind === 'skipped'
+						? 'was skipped because GitHub policy is active'
+						: `failed: ${syncFailureDescription(outcome.reason)}`;
+		new Notice(
+			`Sync one ${summary}, but condition status could not be saved. Settings need recovery.`,
+		);
+		return;
+	}
 	if (result.kind === 'updated') {
 		new Notice("Sync one updated the person's note.");
 		return;
@@ -474,6 +489,10 @@ function showSyncAllResult(result: SyncAllResult): void {
 	}
 	if (result.kind === 'empty') {
 		new Notice('No followed people are available to sync.');
+		if (result.conditionTrackingFailure)
+			new Notice(
+				'Condition status could not be saved. Settings need recovery.',
+			);
 		return;
 	}
 	if (result.kind === 'failed') {
@@ -532,6 +551,10 @@ function showSyncAllResult(result: SyncAllResult): void {
 	if (result.stop?.kind === 'run-failure')
 		parts.push(
 			`${result.stop.unattempted} ${result.stop.unattempted === 1 ? 'person was' : 'people were'} not attempted because sync stopped: ${syncAllRunFailureMessage(result.stop.reason)}`,
+		);
+	if (result.conditionTrackingFailure)
+		parts.push(
+			'Condition status could not be saved. Settings need recovery.',
 		);
 	new Notice(parts.join(' '));
 }

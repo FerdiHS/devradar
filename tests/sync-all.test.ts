@@ -114,6 +114,34 @@ describe('Sync All application', () => {
 		]);
 	});
 
+	it('preserves completed outcomes and reports condition tracking save failure', async () => {
+		const followed = [person('octocat', '20')];
+		const application = new SyncAllApplication({
+			settings: {
+				getSettingsState: () => ready(settings(followed)),
+				applyResolvedConditionsWithinMutation: async () => ({
+					kind: 'write-failure',
+				}),
+			},
+			executor: {
+				execute: async () => ({
+					result: { kind: 'updated' },
+					safeToContinue: true,
+					providerWideStop: false,
+				}),
+			},
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		expect(await application.syncAll()).toEqual({
+			kind: 'completed',
+			outcomes: [{ username: 'octocat', result: { kind: 'updated' } }],
+			conditionTrackingFailure: true,
+		});
+	});
+
 	it('stops after lifecycle interruption without counting the interrupted person', async () => {
 		const followed = [
 			person('first', '20'),

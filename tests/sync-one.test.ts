@@ -137,13 +137,15 @@ const dependencies = (
 		current = candidate;
 		return { kind: 'saved' as const, settings: candidate };
 	});
+	const applyResolvedConditionsWithinMutation = vi.fn<
+		NonNullable<
+			SyncOneDependencies['settings']['applyResolvedConditionsWithinMutation']
+		>
+	>(async () => ({ kind: 'saved' as const, settings: current }));
 	const settingsAuthority = {
 		getSettingsState: vi.fn(() => ready(current)),
 		saveCandidateWithinMutation,
-		applyResolvedConditionsWithinMutation: vi.fn(async () => ({
-			kind: 'saved' as const,
-			settings: current,
-		})),
+		applyResolvedConditionsWithinMutation,
 	};
 	const process = vi.fn(
 		async <T>(
@@ -189,6 +191,7 @@ const dependencies = (
 		mutationGuard,
 		saveCandidateWithinMutation,
 		settingsAuthority,
+		applyResolvedConditionsWithinMutation,
 	};
 };
 
@@ -401,6 +404,25 @@ describe('Sync One application', () => {
 			'provider-rate-limit',
 			'provider-incompatibility',
 		]);
+	});
+
+	it('reports condition tracking persistence failure after updating the note', async () => {
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')]),
+		);
+		fakes.applyResolvedConditionsWithinMutation.mockResolvedValue({
+			kind: 'write-failure',
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({
+			kind: 'condition-tracking-failure',
+			result: { kind: 'updated' },
+		});
+		expect(fakes.notes.process).toHaveBeenCalledOnce();
 	});
 
 	it('does not clear rate-limit condition when a manual response sets a future boundary', async () => {

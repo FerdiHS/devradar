@@ -49,12 +49,16 @@ export type SyncAllResult =
 			unattempted?: number;
 			interruptedPerson?: NonNullable<SyncPersonExecution['interrupted']>;
 	  }>
-	| Readonly<{ kind: 'empty' }>
+	| Readonly<{
+			kind: 'empty';
+			conditionTrackingFailure?: true;
+	  }>
 	| Readonly<{ kind: 'failed'; reason: SyncAllFailureReason }>
 	| Readonly<{
 			kind: 'completed';
 			outcomes: readonly SyncAllPersonOutcome[];
 			stop?: SyncAllStop;
+			conditionTrackingFailure?: true;
 	  }>;
 
 export type SyncAllDependencies = {
@@ -109,9 +113,26 @@ export class SyncAllApplication {
 							resolved.push(
 								...resolvedProviderConditions(result.outcomes),
 							);
-						await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
-							resolved,
-						);
+						try {
+							const saved =
+								await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
+									resolved,
+								);
+							if (
+								saved &&
+								saved.kind !== 'saved' &&
+								saved.kind !== 'internal-failure'
+							)
+								return {
+									...result,
+									conditionTrackingFailure: true as const,
+								};
+						} catch {
+							return {
+								...result,
+								conditionTrackingFailure: true as const,
+							};
+						}
 					}
 					return result;
 				},

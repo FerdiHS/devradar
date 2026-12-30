@@ -39,7 +39,10 @@ vi.mock('obsidian', () => ({
 }));
 
 import DevRadarPlugin from '../src/main';
-import type { SyncOneResult } from '../src/application/sync-one';
+import type {
+	SyncOneApplicationResult,
+	SyncOneResult,
+} from '../src/application/sync-one';
 import type { SyncAllResult } from '../src/application/sync-all';
 import type { NotePersistence } from '../src/application/note-persistence';
 import type { GitHubAdapter } from '../src/adapters/github';
@@ -1246,14 +1249,25 @@ describe('Sync One command wiring', () => {
 		const application = (
 			plugin as unknown as {
 				syncOneApplication: {
-					syncOne: (selection: unknown) => Promise<SyncOneResult>;
+					syncOne: (
+						selection: unknown,
+					) => Promise<SyncOneApplicationResult>;
 				};
 			}
 		).syncOneApplication;
 		const syncOne = vi.spyOn(application, 'syncOne');
-		const cases: ReadonlyArray<readonly [SyncOneResult, string]> = [
+		const cases: ReadonlyArray<
+			readonly [SyncOneApplicationResult, string]
+		> = [
 			[{ kind: 'updated' }, "Sync one updated the person's note."],
 			[{ kind: 'unchanged' }, 'Sync one found no changes.'],
+			[
+				{
+					kind: 'condition-tracking-failure',
+					result: { kind: 'updated' },
+				},
+				"Sync one updated the person's note, but condition status could not be saved. Settings need recovery.",
+			],
 			[
 				{ kind: 'skipped', reason: 'provider-policy' },
 				'Sync one skipped: GitHub policy is active.',
@@ -1500,6 +1514,16 @@ describe('Sync All command wiring', () => {
 			},
 		] as const;
 		const cases: ReadonlyArray<readonly [SyncAllResult, string]> = [
+			[
+				{
+					kind: 'completed',
+					outcomes: [
+						{ username: 'octocat', result: { kind: 'updated' } },
+					],
+					conditionTrackingFailure: true,
+				},
+				'Sync all finished: 1 updated, 0 unchanged, 0 skipped, 0 failed. Condition status could not be saved. Settings need recovery.',
+			],
 			[
 				{
 					kind: 'completed',

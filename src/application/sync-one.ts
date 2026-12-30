@@ -26,6 +26,10 @@ export type SyncOneDependencies = SyncPersonDependencies & {
 
 export type SyncOneApplicationResult =
 	| SyncOneResult
+	| Readonly<{
+			kind: 'condition-tracking-failure';
+			result: SyncOneResult;
+	  }>
 	| Readonly<{ kind: 'interrupted' }>
 	| Readonly<{ kind: 'busy' }>;
 
@@ -55,17 +59,42 @@ export class SyncOneApplication {
 						resolved.push(
 							...resolvedProviderConditions([execution]),
 						);
-						await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
-							resolved,
-						);
+						try {
+							const saved =
+								await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
+									resolved,
+								);
+							if (
+								saved &&
+								saved.kind !== 'saved' &&
+								saved.kind !== 'internal-failure'
+							)
+								return {
+									kind: 'condition-tracking-failure' as const,
+									result: execution.result,
+								};
+						} catch {
+							return {
+								kind: 'condition-tracking-failure' as const,
+								result: execution.result,
+							};
+						}
 					}
 					return execution;
 				},
 			);
 			if (admission.kind === 'busy') return { kind: 'busy' };
-			return admission.value.interrupted === undefined
-				? admission.value.result
-				: { kind: 'interrupted' };
+			if (
+				'kind' in admission.value &&
+				admission.value.kind === 'condition-tracking-failure'
+			)
+				return admission.value;
+			if (
+				'interrupted' in admission.value &&
+				admission.value.interrupted !== undefined
+			)
+				return { kind: 'interrupted' };
+			return admission.value.result;
 		} catch {
 			return { kind: 'failed', reason: 'internal' };
 		}
