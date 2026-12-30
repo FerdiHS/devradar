@@ -170,7 +170,7 @@ export class SyncPersonExecutor {
 		try {
 			const result = this.isLifecycleCurrent()
 				? await this.executePerson(selection, evidence)
-				: this.markInterrupted(
+				: await this.markInterrupted(
 						evidence,
 						selection.githubAccountId,
 						false,
@@ -681,19 +681,99 @@ export class SyncPersonExecutor {
 		return this.dependencies.lifecycle?.isCurrent() ?? true;
 	}
 
-	private markInterrupted(
+	private async markInterrupted(
 		evidence: ExecutionEvidence,
 		githubAccountId: string,
 		requestAttempted: boolean,
 		policy: GitHubPolicyObservation,
-	): SyncOneResult {
+	): Promise<SyncOneResult> {
 		evidence.interrupted = {
 			githubAccountId,
 			requestAttempted,
 			policy,
 		};
-		this.retainProviderPolicy(githubAccountId, policy);
+		if (
+			!(await this.persistInterruptedProviderPolicy(
+				githubAccountId,
+				policy,
+			))
+		)
+			this.retainProviderPolicy(githubAccountId, policy);
 		return failed('internal');
+	}
+
+	private async persistInterruptedProviderPolicy(
+		githubAccountId: string,
+		observation: GitHubPolicyObservation,
+	): Promise<boolean> {
+		const policy = validatePolicy(observation);
+		if (!policy.ok) return true;
+		try {
+			const runtime = this.dependencies.settings.getSettingsState();
+			if (runtime.kind !== 'ready') return false;
+			const current = runtime.settings;
+			const person = current.followedPeople.find(
+				(item) => item.githubAccountId === githubAccountId,
+			);
+			const rateLimitNotBefore = policy.value.rateLimitNotBefore;
+			const pollNotBefore = policy.value.pollNotBefore;
+			const updateGlobal =
+				rateLimitNotBefore !== undefined &&
+				(current.githubRequestPolicy?.rateLimitNotBefore ===
+					undefined ||
+					compareCanonicalTimestamps(
+						rateLimitNotBefore,
+						current.githubRequestPolicy.rateLimitNotBefore,
+					) > 0);
+			const updatePerson =
+				person !== undefined &&
+				pollNotBefore !== undefined &&
+				(person.syncState.github.pollNotBefore === undefined ||
+					compareCanonicalTimestamps(
+						pollNotBefore,
+						person.syncState.github.pollNotBefore,
+					) > 0);
+			if (!updateGlobal && !updatePerson) return true;
+
+			const candidate: DevRadarSettingsV4 = {
+				...current,
+				...(updateGlobal && rateLimitNotBefore !== undefined
+					? {
+							githubRequestPolicy: {
+								...(current.githubRequestPolicy ?? {}),
+								rateLimitNotBefore,
+							},
+						}
+					: {}),
+				...(updatePerson && person && pollNotBefore !== undefined
+					? {
+							followedPeople: current.followedPeople.map(
+								(item) =>
+									item.githubAccountId === githubAccountId
+										? {
+												...item,
+												syncState: {
+													...item.syncState,
+													github: {
+														...item.syncState
+															.github,
+														pollNotBefore,
+													},
+												},
+											}
+										: item,
+							),
+						}
+					: {}),
+			};
+			const saved =
+				await this.dependencies.settings.saveCandidateWithinMutation(
+					candidate,
+				);
+			return saved.kind === 'saved';
+		} catch {
+			return false;
+		}
 	}
 
 	private retainProviderPolicy(

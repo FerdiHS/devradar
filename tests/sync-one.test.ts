@@ -216,7 +216,7 @@ describe('Sync One application', () => {
 		expect(fakes.notes.read).not.toHaveBeenCalled();
 		expect(fakes.notes.process).not.toHaveBeenCalled();
 		expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
-		expect(retainProviderPolicy).toHaveBeenCalledWith('583231', {});
+		expect(retainProviderPolicy).not.toHaveBeenCalled();
 	});
 
 	it('does not start note work when the lifecycle ends after provider retrieval', async () => {
@@ -244,12 +244,45 @@ describe('Sync One application', () => {
 			requestAttempted: true,
 			policy: { rateLimitNotBefore: '2026-08-20T12:05:00.000Z' },
 		});
-		expect(latePolicy).toHaveBeenCalledWith('583231', {
-			rateLimitNotBefore: '2026-08-20T12:05:00.000Z',
-		});
+		expect(latePolicy).not.toHaveBeenCalled();
 		expect(fakes.notes.read).not.toHaveBeenCalled();
 		expect(fakes.notes.process).not.toHaveBeenCalled();
-		expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
+		expect(fakes.saveCandidateWithinMutation).toHaveBeenCalledOnce();
+		expect(
+			fakes.saveCandidateWithinMutation.mock.calls[0]?.[0]
+				.githubRequestPolicy,
+		).toEqual({ rateLimitNotBefore: '2026-08-20T12:05:00.000Z' });
+	});
+
+	it('retains a late provider policy in memory when durable persistence fails', async () => {
+		const fakes = dependencies();
+		fakes.saveCandidateWithinMutation.mockResolvedValue({
+			kind: 'write-failure',
+		});
+		let current = true;
+		fakes.github.retrieveEvents.mockImplementation(async () => {
+			current = false;
+			return successfulProvider([], {
+				pollNotBefore: '2026-08-20T12:10:00.000Z',
+			});
+		});
+		const retainProviderPolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+			retainProviderPolicy,
+		});
+
+		const execution = await executor.execute({
+			githubAccountId: '583231',
+		});
+
+		expect(execution.interrupted).toMatchObject({
+			policy: { pollNotBefore: '2026-08-20T12:10:00.000Z' },
+		});
+		expect(retainProviderPolicy).toHaveBeenCalledWith('583231', {
+			pollNotBefore: '2026-08-20T12:10:00.000Z',
+		});
 	});
 
 	it('does not request provider data while a late policy observation is pending', async () => {
@@ -304,8 +337,8 @@ describe('Sync One application', () => {
 				policy,
 			});
 			expect(fakes.notes.process).not.toHaveBeenCalled();
-			expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
-			expect(retainProviderPolicy).toHaveBeenCalledWith('583231', policy);
+			expect(fakes.saveCandidateWithinMutation).toHaveBeenCalledOnce();
+			expect(retainProviderPolicy).not.toHaveBeenCalled();
 		},
 	);
 
