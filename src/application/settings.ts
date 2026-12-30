@@ -310,6 +310,34 @@ export class SettingsApplication implements SettingsAuthority {
 		});
 	}
 
+	async recordAutomaticNoticeShown(
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<SettingsSaveResult> {
+		return this.mutationGuard.run(async () => {
+			if (this.settingsState.kind !== 'ready')
+				return { kind: 'internal-failure' };
+			const current = this.settingsState.settings;
+			const reportedUnresolvedConditions = [
+				...new Set([
+					...current.automaticSync.reportedUnresolvedConditions,
+					...conditions,
+				]),
+			];
+			if (
+				reportedUnresolvedConditions.length ===
+				current.automaticSync.reportedUnresolvedConditions.length
+			)
+				return { kind: 'saved', settings: current };
+			return this.saveCandidateWithinMutation({
+				...current,
+				automaticSync: {
+					...current.automaticSync,
+					reportedUnresolvedConditions,
+				},
+			});
+		});
+	}
+
 	updateAutomaticStatusInMemory(status: AutomaticSyncResultStatus): void {
 		if (this.settingsState.kind !== 'ready') return;
 		const automaticSync = this.settingsState.settings.automaticSync;

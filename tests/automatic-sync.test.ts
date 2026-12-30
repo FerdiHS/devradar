@@ -251,6 +251,49 @@ describe('automatic sync coordination', () => {
 		});
 	});
 
+	it('suppresses an unresolved warning after its notice is recorded', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+		);
+		await view.settings.load();
+
+		const first = await view.coordinator.trigger('startup');
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+		expect(first.newConditions).toEqual(['provider-rate-limit']);
+		expect(
+			await view.settings.recordAutomaticNoticeShown(first.newConditions),
+		).toMatchObject({ kind: 'saved' });
+
+		const repeated = await view.coordinator.trigger('startup');
+
+		expect(repeated).toMatchObject({
+			kind: 'attempted',
+			newConditions: [],
+		});
+		const state = view.settings.getSettingsState();
+		expect(
+			state.kind === 'ready'
+				? state.settings.automaticSync.reportedUnresolvedConditions
+				: [],
+		).toEqual(['provider-rate-limit']);
+	});
+
 	it('records global policy-only skips with a boundary and no warning condition', () => {
 		const status = mapSyncAllResultToStatus(
 			{
