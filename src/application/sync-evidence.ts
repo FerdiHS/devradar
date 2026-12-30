@@ -12,6 +12,7 @@ export function resolvedProviderConditions(
 	const validAttempts = evidence.filter(
 		(item) =>
 			item.providerObservation?.requestAttempted === true &&
+			item.providerObservation.responseReceived === true &&
 			item.providerObservation.policyValid === true,
 	);
 	if (validAttempts.length === 0) return [];

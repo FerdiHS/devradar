@@ -91,6 +91,7 @@ describe('Sync All application', () => {
 					providerWideStop: false,
 					providerObservation: {
 						requestAttempted: true,
+						responseReceived: true,
 						policyValid: true,
 						observedAt:
 							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
@@ -167,6 +168,44 @@ describe('Sync All application', () => {
 			kind: 'completed',
 			conditionTrackingFailure: true,
 		});
+	});
+
+	it('does not resolve provider warnings from an attempted request with no response', async () => {
+		const followed = [person('octocat', '20')];
+		const applyResolvedConditionsWithinMutation = vi.fn(async () => ({
+			kind: 'saved' as const,
+			settings: settings(followed),
+		}));
+		const application = new SyncAllApplication({
+			settings: {
+				getSettingsState: () => ready(settings(followed)),
+				applyResolvedConditionsWithinMutation,
+			},
+			executor: {
+				execute: async () => ({
+					result: { kind: 'failed', reason: 'provider' },
+					safeToContinue: true,
+					providerWideStop: false,
+					providerObservation: {
+						requestAttempted: true,
+						responseReceived: false,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
+				}),
+			},
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		await application.syncAll();
+
+		expect(applyResolvedConditionsWithinMutation).toHaveBeenCalledWith([
+			'settings-recovery',
+		]);
 	});
 
 	it('stops after lifecycle interruption without counting the interrupted person', async () => {
@@ -488,6 +527,7 @@ describe('Sync All application', () => {
 					result: { kind: 'updated' },
 					providerObservation: {
 						requestAttempted: true,
+						responseReceived: true,
 						policyValid: true,
 						observedAt:
 							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
@@ -499,6 +539,7 @@ describe('Sync All application', () => {
 					result: { kind: 'failed', reason: 'provider' },
 					providerObservation: {
 						requestAttempted: true,
+						responseReceived: false,
 						policyValid: true,
 						observedAt:
 							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,

@@ -60,6 +60,7 @@ export type SyncPersonExecution = Readonly<{
 	providerPolicyBlocked?: boolean;
 	providerObservation?: Readonly<{
 		requestAttempted: boolean;
+		responseReceived?: boolean;
 		policyValid: boolean;
 		observedAt: CanonicalPluginTimestamp;
 		policy: GitHubPolicyObservation;
@@ -77,6 +78,7 @@ type ExecutionEvidence = {
 	providerPolicyBlocked?: boolean;
 	providerObservation?: Readonly<{
 		requestAttempted: boolean;
+		responseReceived?: boolean;
 		policyValid: boolean;
 		observedAt: CanonicalPluginTimestamp;
 		policy: GitHubPolicyObservation;
@@ -294,6 +296,12 @@ export class SyncPersonExecutor {
 		const policy = validatePolicy(provider.policy);
 		evidence.providerObservation = {
 			requestAttempted: provider.requestAttempted,
+			responseReceived:
+				provider.kind === 'success' ||
+				((provider.kind === 'person-failure' ||
+					provider.kind === 'provider-failure') &&
+					provider.failure.category !== 'transport' &&
+					provider.failure.category !== 'transport-contract'),
 			policyValid: policy.ok,
 			observedAt: this.currentInstant() ?? attemptAt,
 			policy: policy.ok ? policy.value : {},

@@ -391,7 +391,16 @@ describe('Sync One application', () => {
 	});
 
 	it('resolves provider conditions from an attempted manual Sync One without changing its result', async () => {
-		const fakes = dependencies();
+		const value = settings({
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				reportedUnresolvedConditions: [
+					'provider-rate-limit',
+					'provider-incompatibility',
+				],
+			},
+		});
+		const fakes = dependencies(value);
 		const application = new SyncOneApplication(fakes.deps);
 
 		const result = await application.syncOne({ githubAccountId: '583231' });
@@ -404,6 +413,32 @@ describe('Sync One application', () => {
 			'provider-rate-limit',
 			'provider-incompatibility',
 		]);
+	});
+
+	it('does not resolve provider conditions after a transport failure', async () => {
+		const value = settings({
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				reportedUnresolvedConditions: [
+					'provider-rate-limit',
+					'provider-incompatibility',
+				],
+			},
+		});
+		const fakes = dependencies(value, {
+			kind: 'person-failure',
+			requestAttempted: true,
+			failure: { category: 'transport' },
+			policy: {},
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({ kind: 'failed', reason: 'provider' });
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith(['settings-recovery']);
 	});
 
 	it('reports condition tracking persistence failure after updating the note', async () => {
@@ -496,6 +531,7 @@ describe('Sync One application', () => {
 			providerWideStop: false,
 			providerObservation: {
 				requestAttempted: true,
+				responseReceived: true,
 				policyValid: true,
 				observedAt:
 					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
@@ -519,6 +555,7 @@ describe('Sync One application', () => {
 			providerWideStop: 'incompatibility',
 			providerObservation: {
 				requestAttempted: false,
+				responseReceived: true,
 				policyValid: true,
 				observedAt:
 					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
@@ -547,6 +584,7 @@ describe('Sync One application', () => {
 			providerWideStop: 'rate-limit',
 			providerObservation: {
 				requestAttempted: false,
+				responseReceived: true,
 				policyValid: true,
 				observedAt:
 					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
