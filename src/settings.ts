@@ -1672,6 +1672,8 @@ function trackingStartChangeStatus(
 			return 'Choose a valid tracking start that is not in the future.';
 		case 'settings-not-ready':
 			return 'Tracking start is unavailable until settings recovery succeeds.';
+		case 'interrupted':
+			return 'Tracking-start change stopped because the plugin was unloaded.';
 		case 'not-followed':
 			return 'That person is no longer followed.';
 		case 'persistence':
@@ -1690,6 +1692,10 @@ function notePathChangeStatus(
 			return 'Enter a valid vault-relative Markdown destination.';
 		case 'settings-not-ready':
 			return 'Note destination changes are unavailable until settings recovery succeeds.';
+		case 'interrupted':
+			if (preparedDestination)
+				return `Note destination change stopped because the plugin was unloaded. @${preparedDestination.username} remains configured at ${preparedDestination.previousPath}. The destination ${preparedDestination.preparedPath} was prepared and left in place.`;
+			return 'Note destination change stopped because the plugin was unloaded.';
 		case 'not-followed':
 			return 'That person is no longer followed.';
 		case 'duplicate':
@@ -1754,6 +1760,8 @@ function unfollowStatus(result: UnfollowResult): string {
 	switch (result.reason) {
 		case 'settings-not-ready':
 			return 'Unfollow is unavailable until settings recovery succeeds.';
+		case 'interrupted':
+			return 'Unfollow stopped because the plugin was unloaded.';
 		case 'not-followed':
 			return 'That person is no longer followed.';
 		case 'persistence':

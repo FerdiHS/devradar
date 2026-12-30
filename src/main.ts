@@ -180,6 +180,7 @@ export default class DevRadarPlugin extends Plugin {
 			settings: this.settingsApplication,
 			notes,
 			mutationGuard,
+			lifecycle,
 			confirmUnfollow: (message) => window.confirm(message),
 			now: () => new Date().toISOString(),
 		});
