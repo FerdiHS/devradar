@@ -21,6 +21,7 @@ import {
 	retainPendingProviderPolicy,
 	type LifecycleToken,
 } from './adapters/obsidian-host-coordination';
+import { ProviderPolicyRecoveryApplication } from './application/provider-policy-recovery';
 import {
 	AutomaticSyncCoordinator,
 	type AutomaticSyncOrigin,
@@ -98,6 +99,7 @@ class SyncOnePicker extends FuzzySuggestModal<SyncOnePickerItem> {
 export default class DevRadarPlugin extends Plugin {
 	private persistence!: ObsidianSettingsPersistence;
 	private settingsApplication!: SettingsApplication;
+	private providerPolicyRecoveryApplication!: ProviderPolicyRecoveryApplication;
 	private followApplication!: FollowApplication;
 	private followManagementApplication!: FollowManagementApplication;
 	private syncOneApplication!: SyncOneApplication;
@@ -133,8 +135,22 @@ export default class DevRadarPlugin extends Plugin {
 			(message) => window.confirm(message),
 			mutationGuard,
 		);
+		this.providerPolicyRecoveryApplication =
+			new ProviderPolicyRecoveryApplication(
+				this.settingsApplication,
+				mutationGuard,
+				{
+					mergeInto: (settings) =>
+						mergePendingProviderPolicy(hostCoordination, settings),
+					clearPersisted: (settings) =>
+						clearPersistedProviderPolicy(
+							hostCoordination,
+							settings,
+						),
+				},
+			);
 		await this.settingsApplication.load();
-		await this.reconcilePendingProviderPolicy();
+		await this.providerPolicyRecoveryApplication.reconcile();
 		const github = new GitHubAdapter({
 			pluginVersion: this.manifest.version,
 			transport: createObsidianGitHubTransport(this.manifest.version),
@@ -242,51 +258,12 @@ export default class DevRadarPlugin extends Plugin {
 
 	async retrySettingsLoad(): Promise<void> {
 		await this.settingsApplication.retrySettingsLoad();
-		await this.reconcilePendingProviderPolicy();
+		await this.providerPolicyRecoveryApplication.reconcile();
 	}
 
 	async resetSettings(): Promise<void> {
 		await this.settingsApplication.resetSettings();
-		await this.reconcilePendingProviderPolicy();
-	}
-
-	private async reconcilePendingProviderPolicy(): Promise<void> {
-		const hostCoordination = getObsidianHostCoordination(this.app);
-		await this.mutationGuard.run(async () => {
-			const current = this.settingsApplication.getSettingsState();
-			if (current.kind !== 'ready') return;
-			const merged = mergePendingProviderPolicy(
-				hostCoordination,
-				current.settings,
-			);
-			if (!merged) {
-				clearPersistedProviderPolicy(
-					hostCoordination,
-					current.settings,
-				);
-				await this.settingsApplication.applyResolvedConditionsWithinMutation(
-					['settings-recovery'],
-				);
-				return;
-			}
-			const candidate = {
-				...merged,
-				automaticSync: {
-					...merged.automaticSync,
-					reportedUnresolvedConditions:
-						merged.automaticSync.reportedUnresolvedConditions.filter(
-							(condition) => condition !== 'settings-recovery',
-						),
-				},
-			};
-			const saved =
-				await this.settingsApplication.saveCandidateWithinMutation(
-					candidate,
-				);
-			if (saved.kind === 'saved') {
-				clearPersistedProviderPolicy(hostCoordination, saved.settings);
-			}
-		});
+		await this.providerPolicyRecoveryApplication.reconcile();
 	}
 
 	async saveActivityFamilies(
