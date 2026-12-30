@@ -112,13 +112,20 @@ export type GitHubResult<T> =
 	| (ResultBase & {
 			readonly kind: 'provider-failure';
 			readonly failure: GitHubFailure;
-	  });
+	  })
+	| (ResultBase & { readonly kind: 'interrupted' });
+
+type CompletedGitHubResult<T> = Exclude<
+	GitHubResult<T>,
+	{ readonly kind: 'interrupted' }
+>;
 
 export type GitHubEventsRequest = {
 	readonly username: string;
 	readonly githubAccountId: string;
 	readonly globalPolicy?: GitHubRequestPolicyV1;
 	readonly pollNotBefore?: string;
+	readonly isLifecycleCurrent?: () => boolean;
 };
 
 export type GitHubAdapterOptions = {
@@ -188,6 +195,12 @@ type PullRequestDetailsResult =
 			readonly quotaExhausted: boolean;
 			readonly scope: 'person' | 'provider';
 			readonly failure: GitHubFailure;
+	  }
+	| {
+			readonly kind: 'interrupted';
+			readonly state: BoundaryState;
+			readonly retryUsed: boolean;
+			readonly quotaExhausted: boolean;
 	  };
 
 function isMatchingPullRequestDetails(
@@ -296,7 +309,10 @@ function toPolicy(state: BoundaryState): GitHubPolicyObservation {
 	};
 }
 
-function resultSuccess<T>(data: T, state: BoundaryState): GitHubResult<T> {
+function resultSuccess<T>(
+	data: T,
+	state: BoundaryState,
+): CompletedGitHubResult<T> {
 	return {
 		kind: 'success',
 		requestAttempted: true,
@@ -308,7 +324,7 @@ function resultSuccess<T>(data: T, state: BoundaryState): GitHubResult<T> {
 function resultNoRequest<T>(
 	notBefore: string,
 	state: BoundaryState,
-): GitHubResult<T> {
+): CompletedGitHubResult<T> {
 	return {
 		kind: 'no-request',
 		requestAttempted: false,
@@ -317,11 +333,22 @@ function resultNoRequest<T>(
 	};
 }
 
+function resultInterrupted<T>(
+	state: BoundaryState,
+	requestAttempted: boolean,
+): GitHubResult<T> {
+	return {
+		kind: 'interrupted',
+		requestAttempted,
+		policy: toPolicy(state),
+	};
+}
+
 function resultPersonFailure<T>(
 	failureValue: GitHubFailure,
 	state: BoundaryState,
 	requestAttempted = true,
-): GitHubResult<T> {
+): CompletedGitHubResult<T> {
 	return {
 		kind: 'person-failure',
 		requestAttempted,
@@ -334,7 +361,7 @@ function resultProviderFailure<T>(
 	failureValue: GitHubFailure,
 	state: BoundaryState,
 	requestAttempted = true,
-): GitHubResult<T> {
+): CompletedGitHubResult<T> {
 	return {
 		kind: 'provider-failure',
 		requestAttempted,
@@ -1071,6 +1098,7 @@ export class GitHubAdapter {
 		number: string,
 		initialState: BoundaryState,
 		initialRetryUsed: boolean,
+		isLifecycleCurrent: () => boolean,
 	): Promise<PullRequestDetailsResult> {
 		let state = initialState;
 		let retryUsed = initialRetryUsed;
@@ -1079,12 +1107,26 @@ export class GitHubAdapter {
 		let responseTime: number | undefined;
 
 		while (response === undefined) {
+			if (!isLifecycleCurrent())
+				return {
+					kind: 'interrupted',
+					state,
+					retryUsed,
+					quotaExhausted: false,
+				};
 			try {
 				response = await this.transport({
 					url,
 					headers: REQUEST_HEADERS(this.pluginVersion),
 				});
 			} catch (error) {
+				if (!isLifecycleCurrent())
+					return {
+						kind: 'interrupted',
+						state,
+						retryUsed,
+						quotaExhausted: false,
+					};
 				if (error instanceof GitHubTransportContractError)
 					return {
 						kind: 'failure',
@@ -1136,6 +1178,13 @@ export class GitHubAdapter {
 			responseObservation ??
 			observeResponse(response, responseTime, state);
 		state = observation.boundary;
+		if (!isLifecycleCurrent())
+			return {
+				kind: 'interrupted',
+				state,
+				retryUsed,
+				quotaExhausted: observation.quotaExhausted,
+			};
 		if (observation.failure !== undefined)
 			return {
 				kind: 'failure',
@@ -1218,16 +1267,23 @@ export class GitHubAdapter {
 
 		const url = `${API_ORIGIN}/users/${input.username}`;
 		let retryUsed = false;
+		let requestAttempted = false;
 		let response: GitHubTransportResponse | undefined;
 		let responseObservation: ResponseObservation | undefined;
 		let responseTime: number | undefined;
+		const isLifecycleCurrent = input.isLifecycleCurrent ?? (() => true);
 		while (response === undefined) {
+			if (!isLifecycleCurrent())
+				return resultInterrupted(state, requestAttempted);
 			try {
+				requestAttempted = true;
 				response = await this.transport({
 					url,
 					headers: REQUEST_HEADERS(this.pluginVersion),
 				});
 			} catch (error) {
+				if (!isLifecycleCurrent())
+					return resultInterrupted(state, requestAttempted);
 				if (error instanceof GitHubTransportContractError)
 					return resultProviderFailure(
 						failure('transport-contract', error.message),
@@ -1273,6 +1329,8 @@ export class GitHubAdapter {
 			responseObservation ??
 			observeResponse(response, responseTime, state);
 		const observedState = observation.boundary;
+		if (!isLifecycleCurrent())
+			return resultInterrupted(observedState, requestAttempted);
 		if (response.status !== 200) {
 			const classified = classifyUnexpectedResponse(
 				response,
@@ -1367,6 +1425,8 @@ export class GitHubAdapter {
 		let page = 1;
 		let url = `${API_ORIGIN}/users/${input.username}/events/public?per_page=${EVENTS_PAGE_SIZE}`;
 		let retryUsed = false;
+		let requestAttempted = false;
+		const isLifecycleCurrent = input.isLifecycleCurrent ?? (() => true);
 		let pollNotBeforeMs: number | undefined;
 		const activities = new Map<string, Activity>();
 
@@ -1375,12 +1435,23 @@ export class GitHubAdapter {
 			let responseObservation: ResponseObservation | undefined;
 			let responseTime: number | undefined;
 			while (response === undefined) {
+				if (!isLifecycleCurrent())
+					return resultInterrupted(
+						{ ...state, pollNotBeforeMs },
+						requestAttempted,
+					);
 				try {
+					requestAttempted = true;
 					response = await this.transport({
 						url,
 						headers: REQUEST_HEADERS(this.pluginVersion),
 					});
 				} catch (error) {
+					if (!isLifecycleCurrent())
+						return resultInterrupted(
+							{ ...state, pollNotBeforeMs },
+							requestAttempted,
+						);
 					if (error instanceof GitHubTransportContractError)
 						return resultProviderFailure(
 							failure('transport-contract', error.message),
@@ -1430,6 +1501,20 @@ export class GitHubAdapter {
 				});
 			state.rateLimitNotBeforeMs =
 				observation.boundary.rateLimitNotBeforeMs;
+			const nextPollNotBeforeMs =
+				response.status === 200
+					? parsePollInterval(response, responseTime)
+					: undefined;
+			if (nextPollNotBeforeMs !== undefined)
+				pollNotBeforeMs = maxBoundary(
+					pollNotBeforeMs,
+					nextPollNotBeforeMs,
+				);
+			if (!isLifecycleCurrent())
+				return resultInterrupted(
+					{ ...observation.boundary, pollNotBeforeMs },
+					requestAttempted,
+				);
 			if (observation.failure !== undefined)
 				return observation.failure.scope === 'provider'
 					? resultProviderFailure(observation.failure.failure, {
@@ -1460,10 +1545,6 @@ export class GitHubAdapter {
 						);
 			}
 
-			const nextPollNotBeforeMs = parsePollInterval(
-				response,
-				responseTime,
-			);
 			if (nextPollNotBeforeMs === undefined)
 				return resultPersonFailure(
 					failure(
@@ -1472,7 +1553,6 @@ export class GitHubAdapter {
 					),
 					{ ...observation.boundary, pollNotBeforeMs },
 				);
-			pollNotBeforeMs = maxBoundary(pollNotBeforeMs, nextPollNotBeforeMs);
 			if (!Array.isArray(response.json))
 				return resultPersonFailure(
 					failure(
@@ -1520,6 +1600,7 @@ export class GitHubAdapter {
 						mapped.number,
 						{ ...state, pollNotBeforeMs },
 						retryUsed,
+						isLifecycleCurrent,
 					);
 					state.rateLimitNotBeforeMs =
 						details.state.rateLimitNotBeforeMs;
@@ -1529,6 +1610,11 @@ export class GitHubAdapter {
 					);
 					retryUsed = details.retryUsed;
 					detailQuotaExhausted ||= details.quotaExhausted;
+					if (details.kind === 'interrupted')
+						return resultInterrupted(
+							details.state,
+							requestAttempted,
+						);
 					if (details.kind === 'failure')
 						return details.scope === 'provider'
 							? resultProviderFailure(details.failure, {

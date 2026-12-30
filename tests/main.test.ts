@@ -39,10 +39,18 @@ vi.mock('obsidian', () => ({
 }));
 
 import DevRadarPlugin from '../src/main';
-import type { SyncOneResult } from '../src/application/sync-one';
+import type {
+	SyncOneApplicationResult,
+	SyncOneResult,
+} from '../src/application/sync-one';
 import type { SyncAllResult } from '../src/application/sync-all';
 import type { NotePersistence } from '../src/application/note-persistence';
 import type { GitHubAdapter } from '../src/adapters/github';
+import {
+	getObsidianHostCoordination,
+	hasPendingProviderPolicy,
+	retainPendingProviderPolicy,
+} from '../src/adapters/obsidian-host-coordination';
 import {
 	ACTIVITY_FAMILIES,
 	createIssueCommentActivity,
@@ -187,6 +195,151 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		obsidianNotice.mockReset();
 		modalState.instances.length = 0;
 		vi.stubGlobal('window', { confirm: vi.fn(() => true) });
+	});
+
+	it('waits for host-owned work before a new plugin instance becomes ready', async () => {
+		const first = fakePlugin(async () => EMPTY);
+		await first.onload();
+		const second = fakePlugin(async () => EMPTY);
+		second.app = first.app;
+
+		const hostState = getObsidianHostCoordination(first.app);
+		let release!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const active = hostState.mutationGuard.run(async () => pending);
+		let loaded = false;
+		const loading = second.onload().then(() => {
+			loaded = true;
+		});
+		await Promise.resolve();
+
+		expect(loaded).toBe(false);
+		release();
+		await Promise.all([active, loading]);
+		expect(loaded).toBe(true);
+	});
+
+	it('persists retained provider policy before a reloaded plugin becomes ready', async () => {
+		const first = fakePlugin(async () => FOLLOWED);
+		await first.onload();
+		const hostState = getObsidianHostCoordination(first.app);
+		const now = Date.now();
+		const rateLimitNotBefore = new Date(now + 60_000).toISOString();
+		const pollNotBefore = new Date(now + 30_000).toISOString();
+		retainPendingProviderPolicy(
+			hostState,
+			'583231',
+			{ rateLimitNotBefore, pollNotBefore },
+			now,
+		);
+		const saved: unknown[] = [];
+		const second = fakePlugin(
+			async () => FOLLOWED,
+			async (candidate) => {
+				saved.push(candidate);
+			},
+		);
+		second.app = first.app;
+
+		await second.onload();
+
+		expect(saved).toHaveLength(1);
+		expect(second.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				githubRequestPolicy: { rateLimitNotBefore },
+				followedPeople: [{ syncState: { github: { pollNotBefore } } }],
+			},
+		});
+		expect(hasPendingProviderPolicy(hostState)).toBe(false);
+	});
+
+	it('keeps the pending provider gate and settings in recovery when reconciliation fails', async () => {
+		const first = fakePlugin(async () => FOLLOWED);
+		await first.onload();
+		const hostState = getObsidianHostCoordination(first.app);
+		const rateLimitNotBefore = new Date(Date.now() + 60_000).toISOString();
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore,
+		});
+		const second = fakePlugin(
+			async () => FOLLOWED,
+			async () => {
+				throw new Error('write failed');
+			},
+		);
+		second.app = first.app;
+
+		await second.onload();
+
+		expect(second.getSettingsState()).toMatchObject({ kind: 'recovery' });
+		expect(hasPendingProviderPolicy(hostState)).toBe(true);
+	});
+
+	it('clears a pending provider boundary already present in persisted settings', async () => {
+		const first = fakePlugin(async () => FOLLOWED);
+		await first.onload();
+		const hostState = getObsidianHostCoordination(first.app);
+		const rateLimitNotBefore = new Date(Date.now() + 60_000).toISOString();
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore,
+		});
+		const saved: unknown[] = [];
+		const second = fakePlugin(
+			async () => ({
+				...FOLLOWED,
+				githubRequestPolicy: { rateLimitNotBefore },
+			}),
+			async (candidate) => {
+				saved.push(candidate);
+			},
+		);
+		second.app = first.app;
+
+		await second.onload();
+
+		expect(saved).toHaveLength(0);
+		expect(hasPendingProviderPolicy(hostState)).toBe(false);
+	});
+
+	it('reconciles pending provider policy after a recovery retry succeeds', async () => {
+		let writes = 0;
+		const settingsWithRecovery = {
+			...FOLLOWED,
+			automaticSync: {
+				...FOLLOWED.automaticSync,
+				reportedUnresolvedConditions: ['settings-recovery'],
+			},
+		};
+		const plugin = fakePlugin(
+			async () => settingsWithRecovery,
+			async () => {
+				writes += 1;
+				if (writes === 1) throw new Error('temporary write failure');
+			},
+		);
+		const hostState = getObsidianHostCoordination(plugin.app);
+		const rateLimitNotBefore = new Date(Date.now() + 60_000).toISOString();
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore,
+		});
+
+		await plugin.onload();
+		expect(plugin.getSettingsState()).toMatchObject({ kind: 'recovery' });
+		expect(hasPendingProviderPolicy(hostState)).toBe(true);
+
+		await plugin.retrySettingsLoad();
+
+		expect(plugin.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				githubRequestPolicy: { rateLimitNotBefore },
+				automaticSync: { reportedUnresolvedConditions: [] },
+			},
+		});
+		expect(hasPendingProviderPolicy(hostState)).toBe(false);
 	});
 
 	it('keeps persistence fail-closed on Mobile without reading data', async () => {
@@ -1096,14 +1249,25 @@ describe('Sync One command wiring', () => {
 		const application = (
 			plugin as unknown as {
 				syncOneApplication: {
-					syncOne: (selection: unknown) => Promise<SyncOneResult>;
+					syncOne: (
+						selection: unknown,
+					) => Promise<SyncOneApplicationResult>;
 				};
 			}
 		).syncOneApplication;
 		const syncOne = vi.spyOn(application, 'syncOne');
-		const cases: ReadonlyArray<readonly [SyncOneResult, string]> = [
+		const cases: ReadonlyArray<
+			readonly [SyncOneApplicationResult, string]
+		> = [
 			[{ kind: 'updated' }, "Sync one updated the person's note."],
 			[{ kind: 'unchanged' }, 'Sync one found no changes.'],
+			[
+				{
+					kind: 'condition-tracking-failure',
+					result: { kind: 'updated' },
+				},
+				"Sync one updated the person's note, but condition status could not be saved. Settings need recovery.",
+			],
 			[
 				{ kind: 'skipped', reason: 'provider-policy' },
 				'Sync one skipped: GitHub policy is active.',
@@ -1350,6 +1514,16 @@ describe('Sync All command wiring', () => {
 			},
 		] as const;
 		const cases: ReadonlyArray<readonly [SyncAllResult, string]> = [
+			[
+				{
+					kind: 'completed',
+					outcomes: [
+						{ username: 'octocat', result: { kind: 'updated' } },
+					],
+					conditionTrackingFailure: true,
+				},
+				'Sync all finished: 1 updated, 0 unchanged, 0 skipped, 0 failed. Condition status could not be saved. Settings need recovery.',
+			],
 			[
 				{
 					kind: 'completed',

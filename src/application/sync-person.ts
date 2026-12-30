@@ -51,15 +51,43 @@ export type SyncOneResult =
 	| { readonly kind: 'skipped'; readonly reason: 'provider-policy' }
 	| { readonly kind: 'failed'; readonly reason: SyncOneFailureReason };
 
+export type SyncLifecycle = Readonly<{ isCurrent: () => boolean }>;
+
 export type SyncPersonExecution = Readonly<{
 	result: SyncOneResult;
 	safeToContinue: boolean;
 	providerWideStop: false | 'incompatibility' | 'rate-limit';
+	providerPolicyBlocked?: boolean;
+	providerObservation?: Readonly<{
+		requestAttempted: boolean;
+		responseReceived?: boolean;
+		policyValid: boolean;
+		observedAt: CanonicalPluginTimestamp;
+		policy: GitHubPolicyObservation;
+	}>;
+	interrupted?: Readonly<{
+		githubAccountId: string;
+		requestAttempted: boolean;
+		policy: GitHubPolicyObservation;
+	}>;
 }>;
 
 type ExecutionEvidence = {
 	persisted: boolean;
 	providerWideStop: false | 'incompatibility' | 'rate-limit';
+	providerPolicyBlocked?: boolean;
+	providerObservation?: Readonly<{
+		requestAttempted: boolean;
+		responseReceived?: boolean;
+		policyValid: boolean;
+		observedAt: CanonicalPluginTimestamp;
+		policy: GitHubPolicyObservation;
+	}>;
+	interrupted?: Readonly<{
+		githubAccountId: string;
+		requestAttempted: boolean;
+		policy: GitHubPolicyObservation;
+	}>;
 };
 
 export type SyncOneProviderResult =
@@ -80,6 +108,11 @@ export type SyncOneProviderResult =
 			readonly requestAttempted: boolean;
 			readonly failure: { readonly category: string };
 			readonly policy: GitHubPolicyObservation;
+	  }
+	| {
+			readonly kind: 'interrupted';
+			readonly requestAttempted: boolean;
+			readonly policy: GitHubPolicyObservation;
 	  };
 
 type SyncOneEvents = {
@@ -88,6 +121,7 @@ type SyncOneEvents = {
 		readonly githubAccountId: string;
 		readonly globalPolicy?: DevRadarSettingsV4['githubRequestPolicy'];
 		readonly pollNotBefore?: string;
+		readonly isLifecycleCurrent?: () => boolean;
 	}) => Promise<SyncOneProviderResult>;
 };
 
@@ -100,6 +134,13 @@ export type SyncPersonDependencies = {
 	readonly notes: Pick<NotePersistence, 'read' | 'process'>;
 	readonly now: () => string;
 	readonly isSupportedPlatform: () => boolean;
+	readonly lifecycle?: SyncLifecycle;
+	readonly hasPendingProviderPolicy?: (githubAccountId: string) => boolean;
+	readonly hasPendingGlobalProviderPolicy?: () => boolean;
+	readonly retainProviderPolicy?: (
+		githubAccountId: string,
+		policy: GitHubPolicyObservation,
+	) => void;
 };
 
 type ValidPolicy = {
@@ -127,17 +168,39 @@ export class SyncPersonExecutor {
 			providerWideStop: false,
 		};
 		try {
-			const result = await this.executePerson(selection, evidence);
+			const result = this.isLifecycleCurrent()
+				? await this.executePerson(selection, evidence)
+				: await this.markInterrupted(
+						evidence,
+						selection.githubAccountId,
+						false,
+						{},
+					);
 			return {
 				result,
 				safeToContinue: result.kind === 'skipped' || evidence.persisted,
 				providerWideStop: evidence.providerWideStop,
+				...(evidence.providerPolicyBlocked
+					? { providerPolicyBlocked: true }
+					: {}),
+				...(evidence.providerObservation === undefined
+					? {}
+					: { providerObservation: evidence.providerObservation }),
+				...(evidence.interrupted === undefined
+					? {}
+					: { interrupted: evidence.interrupted }),
 			};
 		} catch {
 			return {
 				result: failed('internal'),
 				safeToContinue: evidence.persisted,
 				providerWideStop: evidence.providerWideStop,
+				...(evidence.providerPolicyBlocked
+					? { providerPolicyBlocked: true }
+					: {}),
+				...(evidence.providerObservation === undefined
+					? {}
+					: { providerObservation: evidence.providerObservation }),
 			};
 		}
 	}
@@ -165,8 +228,41 @@ export class SyncPersonExecutor {
 
 		const person = resolvePerson(settings.value, selection);
 		if (!person) return failed('invalid-selection');
-		if (isBlockedByPolicy(settings.value, person, attemptAt))
+		if (isBlockedByPolicy(settings.value, person, attemptAt)) {
+			const globalBoundary =
+				settings.value.githubRequestPolicy?.rateLimitNotBefore;
+			const pollBoundary = person.syncState.github.pollNotBefore;
+			evidence.providerPolicyBlocked =
+				globalBoundary !== undefined &&
+				compareCanonicalTimestamps(globalBoundary, attemptAt) > 0;
+			evidence.providerObservation = {
+				requestAttempted: false,
+				policyValid: true,
+				observedAt: attemptAt,
+				policy: {
+					...(globalBoundary === undefined
+						? {}
+						: { rateLimitNotBefore: globalBoundary }),
+					...(pollBoundary === undefined
+						? {}
+						: { pollNotBefore: pollBoundary }),
+				},
+			};
 			return { kind: 'skipped', reason: 'provider-policy' };
+		}
+		if (
+			this.dependencies.hasPendingProviderPolicy?.(person.githubAccountId)
+		) {
+			evidence.providerPolicyBlocked =
+				this.dependencies.hasPendingGlobalProviderPolicy?.() ?? true;
+			evidence.providerObservation = {
+				requestAttempted: false,
+				policyValid: true,
+				observedAt: attemptAt,
+				policy: {},
+			};
+			return { kind: 'skipped', reason: 'provider-policy' };
+		}
 
 		let provider: SyncOneProviderResult;
 		try {
@@ -175,8 +271,16 @@ export class SyncPersonExecutor {
 				githubAccountId: person.githubAccountId,
 				globalPolicy: settings.value.githubRequestPolicy,
 				pollNotBefore: person.syncState.github.pollNotBefore,
+				isLifecycleCurrent: () => this.isLifecycleCurrent(),
 			});
 		} catch {
+			if (!this.isLifecycleCurrent())
+				return this.markInterrupted(
+					evidence,
+					person.githubAccountId,
+					true,
+					{},
+				);
 			return this.finishFailure(
 				{
 					settings: settings.value,
@@ -190,11 +294,37 @@ export class SyncPersonExecutor {
 		}
 
 		const policy = validatePolicy(provider.policy);
+		evidence.providerObservation = {
+			requestAttempted: provider.requestAttempted,
+			responseReceived:
+				provider.kind === 'success' ||
+				((provider.kind === 'person-failure' ||
+					provider.kind === 'provider-failure') &&
+					provider.failure.category !== 'transport' &&
+					provider.failure.category !== 'transport-contract'),
+			policyValid: policy.ok,
+			observedAt: this.currentInstant() ?? attemptAt,
+			policy: policy.ok ? policy.value : {},
+		};
+		if (provider.kind === 'interrupted')
+			return this.markInterrupted(
+				evidence,
+				person.githubAccountId,
+				provider.requestAttempted,
+				policy.ok ? policy.value : {},
+			);
 		if (!policy.ok)
 			return this.finishFailure(
 				{ settings: settings.value, person, attemptAt, policy: {} },
 				'configuration',
 				evidence,
+			);
+		if (!this.isLifecycleCurrent())
+			return this.markInterrupted(
+				evidence,
+				person.githubAccountId,
+				provider.requestAttempted,
+				policy.value,
 			);
 
 		if (provider.kind === 'no-request') {
@@ -251,6 +381,13 @@ export class SyncPersonExecutor {
 		let noteMarkdown: string;
 		try {
 			const read = await this.dependencies.notes.read(person.notePath);
+			if (!this.isLifecycleCurrent())
+				return this.markInterrupted(
+					evidence,
+					person.githubAccountId,
+					provider.requestAttempted,
+					policy.value,
+				);
 			if (read.kind === 'failed')
 				return this.finishFailure(
 					{
@@ -264,6 +401,13 @@ export class SyncPersonExecutor {
 				);
 			noteMarkdown = read.markdown;
 		} catch {
+			if (!this.isLifecycleCurrent())
+				return this.markInterrupted(
+					evidence,
+					person.githubAccountId,
+					provider.requestAttempted,
+					policy.value,
+				);
 			return this.finishFailure(
 				{
 					settings: settings.value,
@@ -275,7 +419,6 @@ export class SyncPersonExecutor {
 				evidence,
 			);
 		}
-
 		const identity: PersonIdentity = {
 			username: person.username,
 			githubId: person.githubAccountId,
@@ -332,6 +475,7 @@ export class SyncPersonExecutor {
 			activities: [],
 		};
 		let noteChanged = false;
+		let noteProcessStarted = false;
 		if (
 			preflight.value.markdown !== noteMarkdown ||
 			preliminary.value.accountingCandidates.length > 0
@@ -339,6 +483,14 @@ export class SyncPersonExecutor {
 			let currentConfirmation: ConfirmedAccounting | undefined;
 			let processed;
 			try {
+				if (!this.isLifecycleCurrent())
+					return this.markInterrupted(
+						evidence,
+						person.githubAccountId,
+						provider.requestAttempted,
+						policy.value,
+					);
+				noteProcessStarted = true;
 				processed = await this.dependencies.notes.process<
 					PersonNoteFailure | SyncDomainError
 				>(person.notePath, (currentMarkdown) => {
@@ -449,10 +601,19 @@ export class SyncPersonExecutor {
 			transition.value,
 			policy.value,
 		);
+		if (!noteProcessStarted && !this.isLifecycleCurrent())
+			return this.markInterrupted(
+				evidence,
+				person.githubAccountId,
+				provider.requestAttempted,
+				policy.value,
+			);
 		return this.saveSuccessfulCandidate(
 			candidate,
 			noteChanged ? 'updated' : 'unchanged',
 			evidence,
+			person.githubAccountId,
+			policy.value,
 		);
 	}
 
@@ -476,6 +637,8 @@ export class SyncPersonExecutor {
 			candidate,
 			'failed',
 			evidence,
+			context.person.githubAccountId,
+			context.policy,
 			reason,
 		);
 	}
@@ -484,6 +647,8 @@ export class SyncPersonExecutor {
 		candidate: DevRadarSettingsV4,
 		result: 'updated' | 'unchanged' | 'failed',
 		evidence: ExecutionEvidence,
+		githubAccountId: string,
+		policy: ValidPolicy,
 		reason?: SyncOneFailureReason,
 	): Promise<SyncOneResult> {
 		try {
@@ -491,9 +656,13 @@ export class SyncPersonExecutor {
 				await this.dependencies.settings.saveCandidateWithinMutation(
 					candidate,
 				);
-			if (saved.kind !== 'saved') return failed('persistence');
+			if (saved.kind !== 'saved') {
+				this.retainProviderPolicy(githubAccountId, policy);
+				return failed('persistence');
+			}
 			evidence.persisted = true;
 		} catch {
+			this.retainProviderPolicy(githubAccountId, policy);
 			return failed('persistence');
 		}
 		return result === 'failed'
@@ -506,6 +675,116 @@ export class SyncPersonExecutor {
 			this.dependencies.now(),
 		);
 		return result.ok ? result.value : undefined;
+	}
+
+	private isLifecycleCurrent(): boolean {
+		return this.dependencies.lifecycle?.isCurrent() ?? true;
+	}
+
+	private async markInterrupted(
+		evidence: ExecutionEvidence,
+		githubAccountId: string,
+		requestAttempted: boolean,
+		policy: GitHubPolicyObservation,
+	): Promise<SyncOneResult> {
+		evidence.interrupted = {
+			githubAccountId,
+			requestAttempted,
+			policy,
+		};
+		if (
+			!(await this.persistInterruptedProviderPolicy(
+				githubAccountId,
+				policy,
+			))
+		)
+			this.retainProviderPolicy(githubAccountId, policy);
+		return failed('internal');
+	}
+
+	private async persistInterruptedProviderPolicy(
+		githubAccountId: string,
+		observation: GitHubPolicyObservation,
+	): Promise<boolean> {
+		const policy = validatePolicy(observation);
+		if (!policy.ok) return true;
+		try {
+			const runtime = this.dependencies.settings.getSettingsState();
+			if (runtime.kind !== 'ready') return false;
+			const current = runtime.settings;
+			const person = current.followedPeople.find(
+				(item) => item.githubAccountId === githubAccountId,
+			);
+			const rateLimitNotBefore = policy.value.rateLimitNotBefore;
+			const pollNotBefore = policy.value.pollNotBefore;
+			const updateGlobal =
+				rateLimitNotBefore !== undefined &&
+				(current.githubRequestPolicy?.rateLimitNotBefore ===
+					undefined ||
+					compareCanonicalTimestamps(
+						rateLimitNotBefore,
+						current.githubRequestPolicy.rateLimitNotBefore,
+					) > 0);
+			const updatePerson =
+				person !== undefined &&
+				pollNotBefore !== undefined &&
+				(person.syncState.github.pollNotBefore === undefined ||
+					compareCanonicalTimestamps(
+						pollNotBefore,
+						person.syncState.github.pollNotBefore,
+					) > 0);
+			if (!updateGlobal && !updatePerson) return true;
+
+			const candidate: DevRadarSettingsV4 = {
+				...current,
+				...(updateGlobal && rateLimitNotBefore !== undefined
+					? {
+							githubRequestPolicy: {
+								...(current.githubRequestPolicy ?? {}),
+								rateLimitNotBefore,
+							},
+						}
+					: {}),
+				...(updatePerson && person && pollNotBefore !== undefined
+					? {
+							followedPeople: current.followedPeople.map(
+								(item) =>
+									item.githubAccountId === githubAccountId
+										? {
+												...item,
+												syncState: {
+													...item.syncState,
+													github: {
+														...item.syncState
+															.github,
+														pollNotBefore,
+													},
+												},
+											}
+										: item,
+							),
+						}
+					: {}),
+			};
+			const saved =
+				await this.dependencies.settings.saveCandidateWithinMutation(
+					candidate,
+				);
+			return saved.kind === 'saved';
+		} catch {
+			return false;
+		}
+	}
+
+	private retainProviderPolicy(
+		githubAccountId: string,
+		policy: GitHubPolicyObservation,
+	): void {
+		try {
+			this.dependencies.retainProviderPolicy?.(githubAccountId, policy);
+		} catch {
+			// Keep the original sync result if the host adapter is unavailable.
+		}
 	}
 }
 

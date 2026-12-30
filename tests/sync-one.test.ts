@@ -22,6 +22,7 @@ import type { GitHubPolicyObservation } from '../src/application/github-identity
 import {
 	createEmptyPersonSyncState,
 	createDefaultAutomaticSyncSettings,
+	type CanonicalPluginTimestamp,
 	type DevRadarSettingsV4,
 } from '../src/domain/settings';
 import {
@@ -130,15 +131,21 @@ const dependencies = (
 	providerResult: SyncOneProviderResult = successfulProvider([]),
 ) => {
 	let current = value;
-	const saveCandidateWithinMutation = vi.fn(
-		async (candidate: DevRadarSettingsV4) => {
-			current = candidate;
-			return { kind: 'saved' as const, settings: candidate };
-		},
-	);
+	const saveCandidateWithinMutation = vi.fn<
+		SyncOneDependencies['settings']['saveCandidateWithinMutation']
+	>(async (candidate: DevRadarSettingsV4) => {
+		current = candidate;
+		return { kind: 'saved' as const, settings: candidate };
+	});
+	const applyResolvedConditionsWithinMutation = vi.fn<
+		NonNullable<
+			SyncOneDependencies['settings']['applyResolvedConditionsWithinMutation']
+		>
+	>(async () => ({ kind: 'saved' as const, settings: current }));
 	const settingsAuthority = {
 		getSettingsState: vi.fn(() => ready(current)),
 		saveCandidateWithinMutation,
+		applyResolvedConditionsWithinMutation,
 	};
 	const process = vi.fn(
 		async <T>(
@@ -161,6 +168,10 @@ const dependencies = (
 	};
 	const mutationGuard: ApplicationMutationGuard = {
 		run: async <T>(operation: () => Promise<T>) => operation(),
+		tryRun: async <T>(operation: () => Promise<T>) => ({
+			kind: 'acquired',
+			value: await operation(),
+		}),
 	};
 	const deps: SyncOneDependencies = {
 		settings: settingsAuthority,
@@ -173,10 +184,377 @@ const dependencies = (
 			.mockReturnValue('2026-08-20T12:01:00.000Z'),
 		isSupportedPlatform: () => true,
 	};
-	return { deps, github, notes, mutationGuard, saveCandidateWithinMutation };
+	return {
+		deps,
+		github,
+		notes,
+		mutationGuard,
+		saveCandidateWithinMutation,
+		settingsAuthority,
+		applyResolvedConditionsWithinMutation,
+	};
 };
 
 describe('Sync One application', () => {
+	it('does not start work when the lifecycle is already invalid', async () => {
+		const fakes = dependencies();
+		const retainProviderPolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => false },
+			retainProviderPolicy,
+		});
+
+		const execution = await executor.execute({ githubAccountId: '583231' });
+
+		expect(execution.interrupted).toEqual({
+			githubAccountId: '583231',
+			requestAttempted: false,
+			policy: {},
+		});
+		expect(fakes.github.retrieveEvents).not.toHaveBeenCalled();
+		expect(fakes.notes.read).not.toHaveBeenCalled();
+		expect(fakes.notes.process).not.toHaveBeenCalled();
+		expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
+		expect(retainProviderPolicy).not.toHaveBeenCalled();
+	});
+
+	it('does not start note work when the lifecycle ends after provider retrieval', async () => {
+		const fakes = dependencies();
+		let current = true;
+		fakes.github.retrieveEvents.mockImplementation(async () => {
+			current = false;
+			return successfulProvider([], {
+				rateLimitNotBefore: '2026-08-20T12:05:00.000Z',
+			});
+		});
+		const latePolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+			retainProviderPolicy: latePolicy,
+		});
+
+		const execution = await executor.execute({
+			githubAccountId: '583231',
+		});
+
+		expect(execution.interrupted).toEqual({
+			githubAccountId: '583231',
+			requestAttempted: true,
+			policy: { rateLimitNotBefore: '2026-08-20T12:05:00.000Z' },
+		});
+		expect(latePolicy).not.toHaveBeenCalled();
+		expect(fakes.notes.read).not.toHaveBeenCalled();
+		expect(fakes.notes.process).not.toHaveBeenCalled();
+		expect(fakes.saveCandidateWithinMutation).toHaveBeenCalledOnce();
+		expect(
+			fakes.saveCandidateWithinMutation.mock.calls[0]?.[0]
+				.githubRequestPolicy,
+		).toEqual({ rateLimitNotBefore: '2026-08-20T12:05:00.000Z' });
+	});
+
+	it('retains a late provider policy in memory when durable persistence fails', async () => {
+		const fakes = dependencies();
+		fakes.saveCandidateWithinMutation.mockResolvedValue({
+			kind: 'write-failure',
+		});
+		let current = true;
+		fakes.github.retrieveEvents.mockImplementation(async () => {
+			current = false;
+			return successfulProvider([], {
+				pollNotBefore: '2026-08-20T12:10:00.000Z',
+			});
+		});
+		const retainProviderPolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+			retainProviderPolicy,
+		});
+
+		const execution = await executor.execute({
+			githubAccountId: '583231',
+		});
+
+		expect(execution.interrupted).toMatchObject({
+			policy: { pollNotBefore: '2026-08-20T12:10:00.000Z' },
+		});
+		expect(retainProviderPolicy).toHaveBeenCalledWith('583231', {
+			pollNotBefore: '2026-08-20T12:10:00.000Z',
+		});
+	});
+
+	it('does not request provider data while a late policy observation is pending', async () => {
+		const fakes = dependencies();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			hasPendingProviderPolicy: () => true,
+		});
+
+		expect(
+			(await executor.execute({ githubAccountId: '583231' })).result,
+		).toEqual({ kind: 'skipped', reason: 'provider-policy' });
+		expect(fakes.github.retrieveEvents).not.toHaveBeenCalled();
+		expect(fakes.notes.read).not.toHaveBeenCalled();
+		expect(fakes.notes.process).not.toHaveBeenCalled();
+		expect(fakes.saveCandidateWithinMutation).not.toHaveBeenCalled();
+	});
+
+	it.each(['failed', 'rejected'] as const)(
+		'does not save a note failure when unload happens during a %s read',
+		async (readOutcome) => {
+			const policy = {
+				pollNotBefore: '2026-08-20T12:10:00.000Z',
+			};
+			const fakes = dependencies(
+				settings(),
+				successfulProvider([], policy),
+			);
+			let current = true;
+			fakes.notes.read.mockImplementation(async () => {
+				current = false;
+				if (readOutcome === 'failed')
+					return {
+						kind: 'failed',
+						error: { kind: 'read-failure' },
+					};
+				throw new Error('read ended after unload');
+			});
+			const retainProviderPolicy = vi.fn();
+			const executor = new SyncPersonExecutor({
+				...fakes.deps,
+				lifecycle: { isCurrent: () => current },
+				retainProviderPolicy,
+			});
+
+			const execution = await executor.execute({
+				githubAccountId: '583231',
+			});
+
+			expect(execution.interrupted).toMatchObject({
+				requestAttempted: true,
+				policy,
+			});
+			expect(fakes.notes.process).not.toHaveBeenCalled();
+			expect(fakes.saveCandidateWithinMutation).toHaveBeenCalledOnce();
+			expect(retainProviderPolicy).not.toHaveBeenCalled();
+		},
+	);
+
+	it('awaits paired state persistence when unload starts after note processing', async () => {
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')]),
+		);
+		let current = true;
+		fakes.notes.process.mockImplementation(async (_path, transform) => {
+			transform(note());
+			current = false;
+			return { kind: 'changed' };
+		});
+		let saveFinished = false;
+		fakes.saveCandidateWithinMutation.mockImplementation(
+			async (candidate) => {
+				await Promise.resolve();
+				saveFinished = true;
+				return { kind: 'saved', settings: candidate };
+			},
+		);
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+		});
+
+		const execution = await executor.execute({
+			githubAccountId: '583231',
+		});
+
+		expect(saveFinished).toBe(true);
+		expect(execution.result).toEqual({ kind: 'updated' });
+		expect(execution.interrupted).toBeUndefined();
+	});
+
+	it('retains observed provider policy when paired settings persistence fails', async () => {
+		const policy = {
+			rateLimitNotBefore: '2026-08-20T12:05:00.000Z',
+			pollNotBefore: '2026-08-20T12:10:00.000Z',
+		};
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')], policy),
+		);
+		let current = true;
+		fakes.notes.process.mockImplementation(async (_path, transform) => {
+			transform(note());
+			current = false;
+			return { kind: 'changed' };
+		});
+		fakes.saveCandidateWithinMutation.mockResolvedValue({
+			kind: 'write-failure',
+		});
+		const retainProviderPolicy = vi.fn();
+		const executor = new SyncPersonExecutor({
+			...fakes.deps,
+			lifecycle: { isCurrent: () => current },
+			retainProviderPolicy,
+		});
+
+		const execution = await executor.execute({ githubAccountId: '583231' });
+
+		expect(execution.result).toEqual({
+			kind: 'failed',
+			reason: 'persistence',
+		});
+		expect(execution.interrupted).toBeUndefined();
+		expect(retainProviderPolicy).toHaveBeenCalledWith('583231', policy);
+	});
+
+	it('returns busy without starting person execution when the guard is owned', async () => {
+		const fakes = dependencies();
+		fakes.mutationGuard.tryRun = async () => ({ kind: 'busy' });
+		const executor = new SyncPersonExecutor(fakes.deps);
+		const execute = vi.spyOn(executor, 'execute');
+		const application = new SyncOneApplication(fakes.deps, executor);
+
+		expect(
+			await application.syncOne({ githubAccountId: '583231' }),
+		).toEqual({ kind: 'busy' });
+		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it('resolves provider conditions from an attempted manual Sync One without changing its result', async () => {
+		const value = settings({
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				reportedUnresolvedConditions: [
+					'provider-rate-limit',
+					'provider-incompatibility',
+				],
+			},
+		});
+		const fakes = dependencies(value);
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({ kind: 'unchanged' });
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith([
+			'settings-recovery',
+			'provider-rate-limit',
+			'provider-incompatibility',
+		]);
+	});
+
+	it('does not resolve provider conditions after a transport failure', async () => {
+		const value = settings({
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				reportedUnresolvedConditions: [
+					'provider-rate-limit',
+					'provider-incompatibility',
+				],
+			},
+		});
+		const fakes = dependencies(value, {
+			kind: 'person-failure',
+			requestAttempted: true,
+			failure: { category: 'transport' },
+			policy: {},
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({ kind: 'failed', reason: 'provider' });
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith(['settings-recovery']);
+	});
+
+	it('reports condition tracking persistence failure after updating the note', async () => {
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')]),
+		);
+		fakes.applyResolvedConditionsWithinMutation.mockResolvedValue({
+			kind: 'write-failure',
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({
+			kind: 'condition-tracking-failure',
+			result: { kind: 'updated' },
+		});
+		expect(fakes.notes.process).toHaveBeenCalledOnce();
+	});
+
+	it('reports an internal condition tracking failure after successful sync', async () => {
+		const fakes = dependencies(
+			settings(),
+			successfulProvider([activity('42')]),
+		);
+		fakes.applyResolvedConditionsWithinMutation.mockResolvedValue({
+			kind: 'internal-failure',
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		expect(
+			await application.syncOne({ githubAccountId: '583231' }),
+		).toEqual({
+			kind: 'condition-tracking-failure',
+			result: { kind: 'updated' },
+		});
+	});
+
+	it('does not clear rate-limit condition when a manual response sets a future boundary', async () => {
+		const value = settings({
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				reportedUnresolvedConditions: ['provider-rate-limit'],
+			},
+		});
+		const fakes = dependencies(
+			value,
+			successfulProvider([], {
+				rateLimitNotBefore: '2026-08-20T12:30:00.000Z',
+			}),
+		);
+		const application = new SyncOneApplication(fakes.deps);
+
+		await application.syncOne({ githubAccountId: '583231' });
+
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith([
+			'settings-recovery',
+			'provider-incompatibility',
+		]);
+	});
+
+	it('does not resolve provider conditions from invalid policy evidence', async () => {
+		const fakes = dependencies(settings(), {
+			kind: 'success',
+			requestAttempted: true,
+			data: { activities: [] },
+			policy: {
+				rateLimitNotBefore: 42 as unknown as string,
+			},
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({ kind: 'failed', reason: 'configuration' });
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith(['settings-recovery']);
+	});
+
 	it('exposes whether the per-person boundary completed for Sync All', async () => {
 		const executor = new SyncPersonExecutor(dependencies().deps);
 
@@ -184,6 +562,14 @@ describe('Sync One application', () => {
 			result: { kind: 'unchanged' },
 			safeToContinue: true,
 			providerWideStop: false,
+			providerObservation: {
+				requestAttempted: true,
+				responseReceived: true,
+				policyValid: true,
+				observedAt:
+					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
+				policy: {},
+			},
 		});
 	});
 
@@ -200,6 +586,14 @@ describe('Sync One application', () => {
 			result: { kind: 'failed', reason: 'provider' },
 			safeToContinue: true,
 			providerWideStop: 'incompatibility',
+			providerObservation: {
+				requestAttempted: false,
+				responseReceived: true,
+				policyValid: true,
+				observedAt:
+					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
+				policy: {},
+			},
 		});
 
 		const application = new SyncOneApplication(fakes.deps, executor);
@@ -221,15 +615,23 @@ describe('Sync One application', () => {
 			result: { kind: 'failed', reason: 'provider' },
 			safeToContinue: true,
 			providerWideStop: 'rate-limit',
+			providerObservation: {
+				requestAttempted: false,
+				responseReceived: true,
+				policyValid: true,
+				observedAt:
+					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
+				policy: {},
+			},
 		});
 	});
 
 	it('delegates once to the shared executor under one guard acquisition', async () => {
 		const fakes = dependencies();
 		let guardCalls = 0;
-		fakes.mutationGuard.run = async <T>(operation: () => Promise<T>) => {
+		fakes.mutationGuard.tryRun = async <T>(operation: () => Promise<T>) => {
 			guardCalls += 1;
-			return operation();
+			return { kind: 'acquired', value: await operation() };
 		};
 		const executor = new SyncPersonExecutor(fakes.deps);
 		const execute = vi.spyOn(executor, 'execute');
@@ -249,10 +651,10 @@ describe('Sync One application', () => {
 			successfulProvider([newActivity]),
 		);
 		const trace: string[] = [];
-		fakes.mutationGuard.run = async <T>(operation: () => Promise<T>) => {
+		fakes.mutationGuard.tryRun = async <T>(operation: () => Promise<T>) => {
 			trace.push('enter');
 			try {
-				return await operation();
+				return { kind: 'acquired', value: await operation() };
 			} finally {
 				trace.push('exit');
 			}
@@ -625,11 +1027,11 @@ describe('Sync One application', () => {
 			kind: 'read',
 			markdown: note().replaceAll('octocat', 'current-octocat'),
 		});
-		fakes.mutationGuard.run = async <T>(operation: () => Promise<T>) => {
+		fakes.mutationGuard.tryRun = async <T>(operation: () => Promise<T>) => {
 			vi.spyOn(fakes.deps.settings, 'getSettingsState').mockReturnValue(
 				ready(authoritative),
 			);
-			return operation();
+			return { kind: 'acquired', value: await operation() };
 		};
 
 		const application = new SyncOneApplication(fakes.deps);
@@ -979,6 +1381,10 @@ describe('Sync One application', () => {
 		};
 		const mutationGuard: ApplicationMutationGuard = {
 			run: async <T>(operation: () => Promise<T>) => operation(),
+			tryRun: async <T>(operation: () => Promise<T>) => ({
+				kind: 'acquired',
+				value: await operation(),
+			}),
 		};
 		const settingsAuthority = new SettingsApplication(
 			persistence,
@@ -1030,7 +1436,10 @@ describe('Sync One application', () => {
 
 		const first = await application.syncOne({ githubAccountId: '583231' });
 
-		expect(first).toEqual({ kind: 'failed', reason: 'persistence' });
+		expect(first).toEqual({
+			kind: 'condition-tracking-failure',
+			result: { kind: 'failed', reason: 'persistence' },
+		});
 		expect(noteMarkdown).toContain(renderActivityEntry(firstActivity));
 		expect(noteMarkdown).not.toContain(
 			renderActivityEntry(recoveredActivity),

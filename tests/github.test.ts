@@ -99,6 +99,161 @@ function eventsRequest() {
 }
 
 describe('GitHub adapter request and identity boundaries', () => {
+	it('stops after an in-flight response and retains its provider policy observation', async () => {
+		let current = true;
+		let requests = 0;
+		const result = await new GitHubAdapter({
+			pluginVersion: '0.2.0-test',
+			transport: async () => {
+				requests += 1;
+				current = false;
+				return response([event()], {
+					headers: {
+						'x-poll-interval': '60',
+						'x-ratelimit-remaining': '0',
+						'x-ratelimit-reset': String(
+							Math.floor((NOW + 120_000) / 1000),
+						),
+					},
+				});
+			},
+			now: () => NOW,
+		}).retrieveEvents({
+			...eventsRequest(),
+			isLifecycleCurrent: () => current,
+		});
+
+		expect(result).toMatchObject({
+			kind: 'interrupted',
+			requestAttempted: true,
+			policy: {
+				rateLimitNotBefore: new Date(NOW + 120_000).toISOString(),
+				pollNotBefore: new Date(NOW + 60_000).toISOString(),
+			},
+		});
+		expect(requests).toBe(1);
+	});
+
+	it('does not retry a failed transport after lifecycle invalidation', async () => {
+		let current = true;
+		let requests = 0;
+		const result = await new GitHubAdapter({
+			pluginVersion: '0.2.0-test',
+			transport: async () => {
+				requests += 1;
+				current = false;
+				throw new Error('transport ended after unload');
+			},
+			now: () => NOW,
+		}).retrieveEvents({
+			...eventsRequest(),
+			isLifecycleCurrent: () => current,
+		});
+
+		expect(result).toMatchObject({
+			kind: 'interrupted',
+			requestAttempted: true,
+		});
+		expect(requests).toBe(1);
+	});
+
+	it('does not retry identity lookup after lifecycle invalidation', async () => {
+		let current = true;
+		let requests = 0;
+		const result = await new GitHubAdapter({
+			pluginVersion: '0.2.0-test',
+			transport: async () => {
+				requests += 1;
+				current = false;
+				return response({}, { status: 500 });
+			},
+			now: () => NOW,
+		}).resolveIdentity({
+			username: USERNAME,
+			isLifecycleCurrent: () => current,
+		});
+
+		expect(result).toMatchObject({
+			kind: 'interrupted',
+			requestAttempted: true,
+		});
+		expect(requests).toBe(1);
+	});
+
+	it('does not start another Events page or Pull Request details after unload', async () => {
+		let current = true;
+		const requests: GitHubTransportRequest[] = [];
+		const github = new GitHubAdapter({
+			pluginVersion: '0.2.0-test',
+			transport: async (request) => {
+				requests.push(request);
+				current = false;
+				return response(
+					[
+						event({
+							id: '2',
+							type: 'PullRequestEvent',
+							payload: {
+								action: 'closed',
+								number: 4,
+								pull_request: { id: 123 },
+							},
+						}),
+					],
+					{
+						headers: {
+							link: `<https://api.github.com/users/${USERNAME}/events/public?page=2&per_page=100>; rel="next"`,
+						},
+					},
+				);
+			},
+			now: () => NOW,
+		});
+
+		const result = await github.retrieveEvents({
+			...eventsRequest(),
+			isLifecycleCurrent: () => current,
+		});
+
+		expect(result.kind).toBe('interrupted');
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.url).toContain('/events/public');
+	});
+
+	it('does not retry Pull Request details after unload during a 5xx response', async () => {
+		let current = true;
+		const requests: GitHubTransportRequest[] = [];
+		const github = new GitHubAdapter({
+			pluginVersion: '0.2.0-test',
+			transport: async (request) => {
+				requests.push(request);
+				if (requests.length === 1)
+					return response([
+						event({
+							type: 'PullRequestEvent',
+							payload: {
+								action: 'closed',
+								number: 4,
+								pull_request: {},
+							},
+						}),
+					]);
+				current = false;
+				return response({}, { status: 500 });
+			},
+			now: () => NOW,
+		});
+
+		const result = await github.retrieveEvents({
+			...eventsRequest(),
+			isLifecycleCurrent: () => current,
+		});
+
+		expect(result.kind).toBe('interrupted');
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.url).toContain('/pulls/4');
+	});
+
 	it('builds exact unauthenticated requests with the supplied plugin version', async () => {
 		const { adapter: github, requests } = adapter([response(identity())]);
 		const result = await github.resolveIdentity({ username: USERNAME });

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApplicationMutationGuard } from '../src/application/mutation-guard';
+import { createApplicationMutationGuard } from '../src/application/mutation-guard';
 import type {
 	CurrentContentTransform,
 	NotePersistence,
@@ -17,6 +18,7 @@ import { renderNewPersonNote } from '../src/domain/person-note';
 import {
 	createEmptyPersonSyncState,
 	createDefaultAutomaticSyncSettings,
+	type CanonicalPluginTimestamp,
 	type DevRadarSettingsV4,
 	type FollowedPersonV1,
 } from '../src/domain/settings';
@@ -48,6 +50,244 @@ const ready = (value: DevRadarSettingsV4): SettingsRuntimeState => ({
 });
 
 describe('Sync All application', () => {
+	it('returns busy without queueing when another operation owns the guard', async () => {
+		const followed = [person('octocat', '20')];
+		const guard = createApplicationMutationGuard();
+		let release!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const owner = guard.run(async () => pending);
+		const execute = vi.fn<SyncPersonExecutor['execute']>();
+		const application = new SyncAllApplication({
+			settings: { getSettingsState: () => ready(settings(followed)) },
+			executor: { execute },
+			mutationGuard: guard,
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		expect(await application.syncAll()).toEqual({ kind: 'busy' });
+		expect(execute).not.toHaveBeenCalled();
+		release();
+		await owner;
+	});
+
+	it('resolves manual Sync All conditions without writing automatic status', async () => {
+		const followed = [person('octocat', '20')];
+		const applyResolvedConditionsWithinMutation = vi.fn(async () => ({
+			kind: 'saved' as const,
+			settings: settings(followed),
+		}));
+		const application = new SyncAllApplication({
+			settings: {
+				getSettingsState: () => ready(settings(followed)),
+				applyResolvedConditionsWithinMutation,
+			},
+			executor: {
+				execute: async () => ({
+					result: { kind: 'updated' },
+					safeToContinue: true,
+					providerWideStop: false,
+					providerObservation: {
+						requestAttempted: true,
+						responseReceived: true,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
+				}),
+			},
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		const result = await application.syncAll();
+
+		expect(result.kind).toBe('completed');
+		expect(applyResolvedConditionsWithinMutation).toHaveBeenCalledWith([
+			'settings-recovery',
+			'person-failure',
+			'provider-rate-limit',
+			'provider-incompatibility',
+		]);
+	});
+
+	it('preserves completed outcomes and reports condition tracking save failure', async () => {
+		const followed = [person('octocat', '20')];
+		const application = new SyncAllApplication({
+			settings: {
+				getSettingsState: () => ready(settings(followed)),
+				applyResolvedConditionsWithinMutation: async () => ({
+					kind: 'write-failure',
+				}),
+			},
+			executor: {
+				execute: async () => ({
+					result: { kind: 'updated' },
+					safeToContinue: true,
+					providerWideStop: false,
+				}),
+			},
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		expect(await application.syncAll()).toEqual({
+			kind: 'completed',
+			outcomes: [{ username: 'octocat', result: { kind: 'updated' } }],
+			conditionTrackingFailure: true,
+		});
+	});
+
+	it('reports internal condition tracking failure after successful Sync All', async () => {
+		const followed = [person('octocat', '20')];
+		const application = new SyncAllApplication({
+			settings: {
+				getSettingsState: () => ready(settings(followed)),
+				applyResolvedConditionsWithinMutation: async () => ({
+					kind: 'internal-failure',
+				}),
+			},
+			executor: {
+				execute: async () => ({
+					result: { kind: 'updated' },
+					safeToContinue: true,
+					providerWideStop: false,
+				}),
+			},
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		expect(await application.syncAll()).toMatchObject({
+			kind: 'completed',
+			conditionTrackingFailure: true,
+		});
+	});
+
+	it('does not resolve provider warnings from an attempted request with no response', async () => {
+		const followed = [person('octocat', '20')];
+		const applyResolvedConditionsWithinMutation = vi.fn(async () => ({
+			kind: 'saved' as const,
+			settings: settings(followed),
+		}));
+		const application = new SyncAllApplication({
+			settings: {
+				getSettingsState: () => ready(settings(followed)),
+				applyResolvedConditionsWithinMutation,
+			},
+			executor: {
+				execute: async () => ({
+					result: { kind: 'failed', reason: 'provider' },
+					safeToContinue: true,
+					providerWideStop: false,
+					providerObservation: {
+						requestAttempted: true,
+						responseReceived: false,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
+				}),
+			},
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		await application.syncAll();
+
+		expect(applyResolvedConditionsWithinMutation).toHaveBeenCalledWith([
+			'settings-recovery',
+		]);
+	});
+
+	it('stops after lifecycle interruption without counting the interrupted person', async () => {
+		const followed = [
+			person('first', '20'),
+			person('second', '21'),
+			person('third', '22'),
+		];
+		let current = true;
+		let calls = 0;
+		const execute = vi.fn<SyncPersonExecutor['execute']>(
+			async (selection) => {
+				calls += 1;
+				if (selection.githubAccountId === '20')
+					return {
+						result: { kind: 'updated' },
+						safeToContinue: true,
+						providerWideStop: false,
+					};
+				current = false;
+				return {
+					result: { kind: 'failed', reason: 'internal' },
+					safeToContinue: false,
+					providerWideStop: false,
+					interrupted: {
+						githubAccountId: '21',
+						requestAttempted: true,
+						policy: {},
+					},
+				};
+			},
+		);
+		const application = new SyncAllApplication({
+			settings: { getSettingsState: () => ready(settings(followed)) },
+			executor: { execute },
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+			lifecycle: { isCurrent: () => current },
+		});
+
+		expect(await application.syncAll()).toEqual({
+			kind: 'interrupted',
+			outcomes: [{ username: 'first', result: { kind: 'updated' } }],
+			unattempted: 1,
+			interruptedPerson: {
+				githubAccountId: '21',
+				requestAttempted: true,
+				policy: {},
+			},
+		});
+		expect(calls).toBe(2);
+	});
+
+	it('preserves completed outcomes when unload happens before the next person', async () => {
+		const followed = [person('first', '20'), person('second', '21')];
+		let current = true;
+		const execute = vi.fn<SyncPersonExecutor['execute']>(async () => {
+			current = false;
+			return {
+				result: { kind: 'updated' },
+				safeToContinue: true,
+				providerWideStop: false,
+			};
+		});
+		const application = new SyncAllApplication({
+			settings: { getSettingsState: () => ready(settings(followed)) },
+			executor: { execute },
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+			lifecycle: { isCurrent: () => current },
+		});
+
+		expect(await application.syncAll()).toEqual({
+			kind: 'interrupted',
+			outcomes: [{ username: 'first', result: { kind: 'updated' } }],
+			unattempted: 1,
+		});
+		expect(execute).toHaveBeenCalledTimes(1);
+	});
+
 	it('stops before person work when settings are not ready', async () => {
 		const executor: Pick<SyncPersonExecutor, 'execute'> = {
 			execute: vi.fn(),
@@ -60,7 +300,7 @@ describe('Sync All application', () => {
 				}),
 			},
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -83,7 +323,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => ready(invalid) },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -105,7 +345,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => false,
 		});
@@ -125,7 +365,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => ready(settings([])) },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -162,7 +402,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => ready(settings(followed)) },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -274,7 +514,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: settingsAuthority,
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => successfulSyncAt,
 			isSupportedPlatform: () => true,
 		});
@@ -282,10 +522,29 @@ describe('Sync All application', () => {
 		expect(await application.syncAll()).toEqual({
 			kind: 'completed',
 			outcomes: [
-				{ username: 'zebra', result: { kind: 'updated' } },
+				{
+					username: 'zebra',
+					result: { kind: 'updated' },
+					providerObservation: {
+						requestAttempted: true,
+						responseReceived: true,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
+				},
 				{
 					username: 'octocat',
 					result: { kind: 'failed', reason: 'provider' },
+					providerObservation: {
+						requestAttempted: true,
+						responseReceived: false,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
 				},
 			],
 		});
@@ -340,7 +599,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => runtime },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -354,6 +613,7 @@ describe('Sync All application', () => {
 				{
 					username: 'zebra',
 					result: { kind: 'failed', reason: 'provider' },
+					providerWideStop: 'rate-limit',
 				},
 			],
 			stop: { kind: 'provider-policy', skipped: 2 },
@@ -388,7 +648,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => runtime },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -426,7 +686,7 @@ describe('Sync All application', () => {
 					}),
 			},
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -462,7 +722,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => ready(settings(followed)) },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -476,6 +736,7 @@ describe('Sync All application', () => {
 				{
 					username: 'zebra',
 					result: { kind: 'failed', reason: 'provider' },
+					providerWideStop: 'incompatibility',
 				},
 			],
 			stop: { kind: 'provider-incompatibility', skipped: 2 },
@@ -516,7 +777,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => runtime },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => instants[instantIndex++] ?? '2026-09-23T12:01:01.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -571,7 +832,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => runtime },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => instants[instantIndex++] ?? '2026-09-23T12:33:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -610,7 +871,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => runtime },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -644,7 +905,7 @@ describe('Sync All application', () => {
 				},
 			},
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -672,7 +933,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState },
 			executor,
-			mutationGuard: { run: async (operation) => operation() },
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -715,9 +976,7 @@ describe('Sync All application', () => {
 		const application = new SyncAllApplication({
 			settings: { getSettingsState: () => ready(settings(followed)) },
 			executor,
-			mutationGuard: {
-				run: async <T>(operation: () => Promise<T>) => operation(),
-			},
+			mutationGuard: createApplicationMutationGuard(),
 			now: () => '2026-09-23T12:00:00.000Z',
 			isSupportedPlatform: () => true,
 		});
@@ -793,8 +1052,11 @@ describe('Sync All application', () => {
 		let guardCalls = 0;
 		const mutationGuard: ApplicationMutationGuard = {
 			run: async <T>(operation: () => Promise<T>) => {
-				guardCalls += 1;
 				return operation();
+			},
+			tryRun: async <T>(operation: () => Promise<T>) => {
+				guardCalls += 1;
+				return { kind: 'acquired', value: await operation() };
 			},
 		};
 		const application = new SyncAllApplication({

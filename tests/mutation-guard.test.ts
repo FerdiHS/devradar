@@ -39,4 +39,44 @@ describe('application mutation guard', () => {
 		await expect(first).rejects.toThrow('expected');
 		expect(await second).toBe('next');
 	});
+
+	it('returns busy without queueing a non-blocking operation', async () => {
+		const guard = createApplicationMutationGuard();
+		const events: string[] = [];
+		let release!: () => void;
+		const firstBlocked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const first = guard.run(async () => {
+			events.push('first-start');
+			await firstBlocked;
+			events.push('first-end');
+		});
+
+		await Promise.resolve();
+		expect(await guard.tryRun(async () => events.push('try-run'))).toEqual({
+			kind: 'busy',
+		});
+		expect(events).toEqual(['first-start']);
+
+		release();
+		await first;
+		expect(await guard.tryRun(async () => 'after-release')).toEqual({
+			kind: 'acquired',
+			value: 'after-release',
+		});
+	});
+
+	it('releases non-blocking ownership after rejection', async () => {
+		const guard = createApplicationMutationGuard();
+		await expect(
+			guard.tryRun(async () => {
+				throw new Error('expected');
+			}),
+		).rejects.toThrow('expected');
+		expect(await guard.tryRun(async () => 'next')).toEqual({
+			kind: 'acquired',
+			value: 'next',
+		});
+	});
 });

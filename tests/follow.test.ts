@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { FollowApplication, type FollowDraft } from '../src/application/follow';
 import {
+	GitHubAdapter,
+	type GitHubTransportResponse,
+} from '../src/adapters/github';
+import {
+	clearPersistedProviderPolicy,
+	getObsidianHostCoordination,
+	hasPendingGlobalProviderPolicy,
+	retainPendingProviderPolicy,
+} from '../src/adapters/obsidian-host-coordination';
+import {
 	createApplicationMutationGuard,
 	type ApplicationMutationGuard,
 } from '../src/application/mutation-guard';
@@ -181,6 +191,12 @@ function followApp(
 		notes?: ReturnType<typeof fakeNotes>;
 		save?: (candidate: DevRadarSettingsV4) => SettingsSaveResult;
 		mutationGuard?: ApplicationMutationGuard;
+		lifecycle?: Readonly<{ isCurrent: () => boolean }>;
+		hasPendingGlobalProviderPolicy?: () => boolean;
+		retainGlobalProviderPolicy?: (notBefore: string) => void;
+		onPersistedGlobalProviderPolicy?: (
+			settings: DevRadarSettingsV4,
+		) => void;
 	} = {},
 ) {
 	const settingsPort = fakeSettings(initial, options.save);
@@ -192,12 +208,169 @@ function followApp(
 		notes,
 		mutationGuard:
 			options.mutationGuard ?? createApplicationMutationGuard(),
+		lifecycle: options.lifecycle,
 		now: () => NOW,
+		hasPendingGlobalProviderPolicy: options.hasPendingGlobalProviderPolicy,
+		retainGlobalProviderPolicy: options.retainGlobalProviderPolicy,
+		onPersistedGlobalProviderPolicy:
+			options.onPersistedGlobalProviderPolicy,
 	});
 	return { app, settingsPort, github, notes };
 }
 
 describe('FollowApplication', () => {
+	it.each([
+		['identity', 'saved'],
+		['identity', 'write-failure'],
+		['note-completion', 'saved'],
+		['note-completion', 'write-failure'],
+		['note-exception', 'saved'],
+		['note-exception', 'write-failure'],
+	] as const)(
+		'persists a rate-limit boundary after unload during %s with %s persistence',
+		async (unloadStage, saveKind) => {
+			const initial = settings();
+			const hostCoordination = getObsidianHostCoordination({});
+			let current = true;
+			const saves: DevRadarSettingsV4[] = [];
+			const persistence: SettingsPersistence = {
+				load: async () => ({
+					kind: 'loaded',
+					settings: initial,
+					needsMigration: false,
+				}),
+				save: async (value) => {
+					const candidate = value as DevRadarSettingsV4;
+					saves.push(candidate);
+					return saveKind === 'saved'
+						? { kind: 'saved', settings: candidate }
+						: { kind: 'write-failure' };
+				},
+			};
+			const settingsApplication = new SettingsApplication(
+				persistence,
+				() => true,
+				hostCoordination.mutationGuard,
+			);
+			await settingsApplication.load();
+			const github = new GitHubAdapter({
+				pluginVersion: '0.2.0-test',
+				transport: async (): Promise<GitHubTransportResponse> => {
+					if (unloadStage === 'identity') {
+						current = false;
+						return {
+							status: 429,
+							headers: { 'retry-after': '600' },
+							json: { message: 'rate limited' },
+						};
+					}
+					return {
+						status: 200,
+						headers: {
+							'x-ratelimit-remaining': '0',
+							'x-ratelimit-reset': String(
+								(Date.parse(NOW) + 600_000) / 1000,
+							),
+						},
+						json: {
+							login: 'octocat',
+							id: 42,
+							type: 'User',
+						},
+					};
+				},
+				now: () => Date.parse(NOW),
+			});
+			const notes = fakeNotes();
+			if (unloadStage !== 'identity')
+				notes.prepareAssociation.mockImplementation(async () => {
+					current = false;
+					if (unloadStage === 'note-exception')
+						throw new Error('note preparation ended after unload');
+					return { kind: 'created' };
+				});
+			const app = new FollowApplication({
+				settings: settingsApplication,
+				github,
+				notes,
+				mutationGuard: hostCoordination.mutationGuard,
+				lifecycle: { isCurrent: () => current },
+				now: () => NOW,
+				retainGlobalProviderPolicy: (notBefore) =>
+					retainPendingProviderPolicy(
+						hostCoordination,
+						undefined,
+						{ rateLimitNotBefore: notBefore },
+						Date.parse(NOW),
+					),
+				onPersistedGlobalProviderPolicy: (saved) =>
+					clearPersistedProviderPolicy(
+						hostCoordination,
+						saved,
+						Date.parse(NOW),
+					),
+			});
+
+			await expect(app.follow(draft())).resolves.toEqual({
+				kind: 'failed',
+				reason: 'interrupted',
+			});
+			expect(notes.prepareAssociation).toHaveBeenCalledTimes(
+				unloadStage === 'identity' ? 0 : 1,
+			);
+			expect(saves).toHaveLength(1);
+			expect(saves[0]?.followedPeople).toEqual(initial.followedPeople);
+			const boundary = new Date(Date.parse(NOW) + 600_000).toISOString();
+			expect(saves[0]?.githubRequestPolicy?.rateLimitNotBefore).toBe(
+				boundary,
+			);
+			expect(
+				hasPendingGlobalProviderPolicy(
+					hostCoordination,
+					Date.parse(NOW),
+				),
+			).toBe(saveKind === 'write-failure');
+		},
+	);
+
+	it('stops after identity returns following lifecycle invalidation', async () => {
+		let current = true;
+		const view = followApp(settings(), identitySuccess(), {
+			lifecycle: { isCurrent: () => current },
+		});
+		view.github.resolveIdentity.mockImplementation(async () => {
+			current = false;
+			return identitySuccess();
+		});
+
+		await expect(view.app.follow(draft())).resolves.toEqual({
+			kind: 'failed',
+			reason: 'interrupted',
+		});
+		expect(view.notes.prepareAssociation).not.toHaveBeenCalled();
+		expect(view.settingsPort.saveCandidate).not.toHaveBeenCalled();
+	});
+
+	it('does not save Follow settings when lifecycle ends during note preparation', async () => {
+		let current = true;
+		const notes = fakeNotes();
+		notes.prepareAssociation.mockImplementation(async () => {
+			current = false;
+			return { kind: 'created' };
+		});
+		const view = followApp(settings(), identitySuccess(), {
+			notes,
+			lifecycle: { isCurrent: () => current },
+		});
+
+		await expect(view.app.follow(draft())).resolves.toEqual({
+			kind: 'failed',
+			reason: 'interrupted',
+		});
+		expect(notes.prepareAssociation).toHaveBeenCalledOnce();
+		expect(view.settingsPort.saveCandidate).not.toHaveBeenCalled();
+	});
+
 	it('persists a complete candidate and activates only after saving', async () => {
 		const base = settings();
 		const initial = {
@@ -377,12 +550,16 @@ describe('FollowApplication', () => {
 	);
 
 	it('gives policy-only persistence failure precedence for failed identity', async () => {
+		const retainGlobalProviderPolicy = vi.fn();
 		const view = followApp(
 			settings(),
 			identityFailure('person-failure', {
 				rateLimitNotBefore: OBSERVED_BOUNDARY,
 			}),
-			{ save: () => ({ kind: 'write-failure' }) },
+			{
+				save: () => ({ kind: 'write-failure' }),
+				retainGlobalProviderPolicy,
+			},
 		);
 
 		const result = await view.app.follow(draft());
@@ -390,6 +567,9 @@ describe('FollowApplication', () => {
 		expect(result).toEqual({ kind: 'failed', reason: 'persistence' });
 		expect(view.settingsPort.getSettingsState().kind).toBe('recovery');
 		expect(view.notes.prepareAssociation).not.toHaveBeenCalled();
+		expect(retainGlobalProviderPolicy).toHaveBeenCalledWith(
+			OBSERVED_BOUNDARY,
+		);
 	});
 
 	it('does not request GitHub again while settings recovery is active', async () => {
@@ -439,10 +619,14 @@ describe('FollowApplication', () => {
 	});
 
 	it('leaves the candidate inactive when the final save fails', async () => {
+		const retainGlobalProviderPolicy = vi.fn();
 		const view = followApp(
 			settings(),
 			identitySuccess({ rateLimitNotBefore: OBSERVED_BOUNDARY }),
-			{ save: () => ({ kind: 'write-failure' }) },
+			{
+				save: () => ({ kind: 'write-failure' }),
+				retainGlobalProviderPolicy,
+			},
 		);
 
 		const result = await view.app.follow(draft());
@@ -454,6 +638,9 @@ describe('FollowApplication', () => {
 		).toHaveLength(2);
 		expect(view.notes.prepareAssociation).toHaveBeenCalledTimes(1);
 		expect(view.settingsPort.saveCandidate).toHaveBeenCalledTimes(1);
+		expect(retainGlobalProviderPolicy).toHaveBeenCalledWith(
+			OBSERVED_BOUNDARY,
+		);
 	});
 
 	it('reloads after final-save failure and reuses the prepared section', async () => {
@@ -608,6 +795,18 @@ describe('FollowApplication', () => {
 			},
 		};
 		const view = followApp(blocked, identitySuccess());
+
+		const result = await view.app.follow(draft());
+
+		expect(result).toEqual({ kind: 'skipped', reason: 'provider-policy' });
+		expect(view.github.resolveIdentity).not.toHaveBeenCalled();
+		expect(view.notes.prepareAssociation).not.toHaveBeenCalled();
+	});
+
+	it('does not request GitHub when a global policy is pending in host state', async () => {
+		const view = followApp(settings(), identitySuccess(), {
+			hasPendingGlobalProviderPolicy: () => true,
+		});
 
 		const result = await view.app.follow(draft());
 

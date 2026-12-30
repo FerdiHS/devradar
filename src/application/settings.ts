@@ -1,5 +1,8 @@
 import {
 	createEmptySettingsV4,
+	validatePersistedSettingsV4,
+	type AutomaticSyncCondition,
+	type AutomaticSyncResultStatus,
 	type AutomaticSyncSettingsV1,
 	type DevRadarSettingsV4,
 	type SchemaV1ValidationError,
@@ -72,6 +75,16 @@ export type SettingsAuthority = SettingsApplicationHost & {
 	saveAutomaticPreferences(
 		change: AutomaticSyncPreferenceChange,
 	): Promise<SettingsSaveResult>;
+	applyAutomaticSyncUpdate(
+		update: AutomaticSyncUpdate,
+	): Promise<SettingsSaveResult>;
+	applyAutomaticSyncUpdateWithinMutation(
+		update: AutomaticSyncUpdate,
+	): Promise<SettingsSaveResult>;
+	applyResolvedConditionsWithinMutation(
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<SettingsSaveResult>;
+	updateAutomaticStatusInMemory(status: AutomaticSyncResultStatus): void;
 };
 
 export type AutomaticSyncPreferenceChange = Partial<
@@ -83,6 +96,12 @@ export type AutomaticSyncPreferenceChange = Partial<
 		| 'noticePreference'
 	>
 >;
+
+export type AutomaticSyncUpdate = Readonly<{
+	status: AutomaticSyncResultStatus;
+	resolvedConditions: readonly AutomaticSyncCondition[];
+	persistSameSequence?: boolean;
+}>;
 
 export function isResettableSettingsDiagnostic(
 	diagnostic: SettingsRecoveryDiagnostic,
@@ -132,6 +151,31 @@ export class SettingsApplication implements SettingsAuthority {
 		if (!this.persistence) return { kind: 'internal-failure' };
 		try {
 			const result = await this.persistence.save(candidate);
+			if (result.kind === 'saved') {
+				const current = this.settingsState;
+				const currentStatus =
+					current.kind === 'ready'
+						? current.settings.automaticSync.lastAutomaticSync
+						: undefined;
+				const savedStatus =
+					result.settings.automaticSync.lastAutomaticSync;
+				const settings =
+					currentStatus !== undefined &&
+					(currentStatus.triggerSequence ?? -1) >
+						(savedStatus?.triggerSequence ?? -1)
+						? {
+								...result.settings,
+								automaticSync: {
+									...result.settings.automaticSync,
+									lastAutomaticSync: currentStatus,
+								},
+							}
+						: result.settings;
+				this.settingsState = { kind: 'ready', settings };
+				return settings === result.settings
+					? result
+					: { kind: 'saved', settings };
+			}
 			this.settingsState = toRuntimeStateFromSave(result);
 			return result;
 		} catch {
@@ -191,6 +235,99 @@ export class SettingsApplication implements SettingsAuthority {
 			};
 			return this.saveCandidateWithinMutation(candidate);
 		});
+	}
+
+	async applyAutomaticSyncUpdate(
+		update: AutomaticSyncUpdate,
+	): Promise<SettingsSaveResult> {
+		return this.mutationGuard.run(() =>
+			this.applyAutomaticSyncUpdateWithinMutation(update),
+		);
+	}
+
+	async applyAutomaticSyncUpdateWithinMutation(
+		update: AutomaticSyncUpdate,
+	): Promise<SettingsSaveResult> {
+		if (this.settingsState.kind !== 'ready')
+			return { kind: 'internal-failure' };
+		const current = this.settingsState.settings;
+		const automaticSync = current.automaticSync;
+		const currentSequence =
+			automaticSync.lastAutomaticSync?.triggerSequence ?? -1;
+		const statusIsNewer =
+			currentSequence < update.status.triggerSequence ||
+			(update.persistSameSequence === true &&
+				currentSequence === update.status.triggerSequence);
+		const resolved = new Set(update.resolvedConditions);
+		const reportedUnresolvedConditions =
+			automaticSync.reportedUnresolvedConditions.filter(
+				(condition) => !resolved.has(condition),
+			);
+		if (
+			!statusIsNewer &&
+			reportedUnresolvedConditions.length ===
+				automaticSync.reportedUnresolvedConditions.length
+		)
+			return { kind: 'saved', settings: current };
+
+		const candidate: DevRadarSettingsV4 = {
+			...current,
+			automaticSync: {
+				...automaticSync,
+				...(statusIsNewer ? { lastAutomaticSync: update.status } : {}),
+				reportedUnresolvedConditions,
+			},
+		};
+		if (
+			!validatePersistedSettingsV4(candidate, new Date().toISOString()).ok
+		)
+			return { kind: 'internal-failure' };
+		return this.saveCandidateWithinMutation(candidate);
+	}
+
+	async applyResolvedConditionsWithinMutation(
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<SettingsSaveResult> {
+		if (this.settingsState.kind !== 'ready')
+			return { kind: 'internal-failure' };
+		const current = this.settingsState.settings;
+		const resolved = new Set(conditions);
+		const reportedUnresolvedConditions =
+			current.automaticSync.reportedUnresolvedConditions.filter(
+				(condition) => !resolved.has(condition),
+			);
+		if (
+			reportedUnresolvedConditions.length ===
+			current.automaticSync.reportedUnresolvedConditions.length
+		)
+			return { kind: 'saved', settings: current };
+		return this.saveCandidateWithinMutation({
+			...current,
+			automaticSync: {
+				...current.automaticSync,
+				reportedUnresolvedConditions,
+			},
+		});
+	}
+
+	updateAutomaticStatusInMemory(status: AutomaticSyncResultStatus): void {
+		if (this.settingsState.kind !== 'ready') return;
+		const automaticSync = this.settingsState.settings.automaticSync;
+		if (
+			(automaticSync.lastAutomaticSync?.triggerSequence ?? -1) >=
+			status.triggerSequence
+		)
+			return;
+		this.settingsState = {
+			kind: 'ready',
+			settings: {
+				...this.settingsState.settings,
+				automaticSync: {
+					...automaticSync,
+					lastAutomaticSync: status,
+				},
+			},
+		};
 	}
 
 	isRecoveryActionPending(): boolean {

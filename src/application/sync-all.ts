@@ -8,7 +8,13 @@ import {
 import type { ApplicationMutationGuard } from './mutation-guard';
 import type { SettingsAuthority, SettingsRuntimeState } from './settings';
 import type { SyncOneResult } from './sync-one';
-import type { SyncPersonExecutor } from './sync-person';
+import type {
+	SyncLifecycle,
+	SyncPersonExecution,
+	SyncPersonExecutor,
+} from './sync-person';
+import type { AutomaticSyncCondition } from '../domain/settings';
+import { resolvedProviderConditions } from './sync-evidence';
 
 export type SyncAllFailureReason =
 	| 'unsupported-platform'
@@ -19,6 +25,9 @@ export type SyncAllFailureReason =
 export type SyncAllPersonOutcome = Readonly<{
 	username: string;
 	result: SyncOneResult;
+	providerWideStop?: SyncPersonExecution['providerWideStop'];
+	providerPolicyBlocked?: boolean;
+	providerObservation?: SyncPersonExecution['providerObservation'];
 }>;
 
 export type SyncAllStop =
@@ -33,20 +42,35 @@ export type SyncAllStop =
 	  }>;
 
 export type SyncAllResult =
-	| Readonly<{ kind: 'empty' }>
+	| Readonly<{ kind: 'busy' }>
+	| Readonly<{
+			kind: 'interrupted';
+			outcomes: readonly SyncAllPersonOutcome[];
+			unattempted?: number;
+			interruptedPerson?: NonNullable<SyncPersonExecution['interrupted']>;
+	  }>
+	| Readonly<{
+			kind: 'empty';
+			conditionTrackingFailure?: true;
+	  }>
 	| Readonly<{ kind: 'failed'; reason: SyncAllFailureReason }>
 	| Readonly<{
 			kind: 'completed';
 			outcomes: readonly SyncAllPersonOutcome[];
 			stop?: SyncAllStop;
+			conditionTrackingFailure?: true;
 	  }>;
 
 export type SyncAllDependencies = {
-	readonly settings: Pick<SettingsAuthority, 'getSettingsState'>;
+	readonly settings: Pick<SettingsAuthority, 'getSettingsState'> &
+		Partial<
+			Pick<SettingsAuthority, 'applyResolvedConditionsWithinMutation'>
+		>;
 	readonly executor: Pick<SyncPersonExecutor, 'execute'>;
 	readonly mutationGuard: ApplicationMutationGuard;
 	readonly now: () => string;
 	readonly isSupportedPlatform: () => boolean;
+	readonly lifecycle?: SyncLifecycle;
 };
 
 type ReadySettingsSnapshot = {
@@ -64,15 +88,70 @@ export class SyncAllApplication {
 
 	async syncAll(): Promise<SyncAllResult> {
 		try {
-			return await this.dependencies.mutationGuard.run(() =>
-				this.execute(),
+			const admission = await this.dependencies.mutationGuard.tryRun(
+				async () => {
+					const result = await this.execute();
+					if (
+						result.kind === 'completed' ||
+						result.kind === 'empty'
+					) {
+						const resolved: AutomaticSyncCondition[] = [
+							'settings-recovery',
+						];
+						if (
+							result.kind === 'empty' ||
+							(result.stop === undefined &&
+								result.outcomes.length > 0 &&
+								result.outcomes.every(
+									(outcome) =>
+										outcome.result.kind === 'updated' ||
+										outcome.result.kind === 'unchanged',
+								))
+						)
+							resolved.push('person-failure');
+						if (result.kind === 'completed')
+							resolved.push(
+								...resolvedProviderConditions(result.outcomes),
+							);
+						try {
+							const saved =
+								await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
+									resolved,
+								);
+							if (saved && saved.kind !== 'saved')
+								return {
+									...result,
+									conditionTrackingFailure: true as const,
+								};
+						} catch {
+							return {
+								...result,
+								conditionTrackingFailure: true as const,
+							};
+						}
+					}
+					return result;
+				},
 			);
+			return admission.kind === 'busy'
+				? { kind: 'busy' }
+				: admission.value;
+		} catch {
+			return { kind: 'failed', reason: 'internal' };
+		}
+	}
+
+	async syncAllWithinMutation(): Promise<SyncAllResult> {
+		try {
+			return await this.execute();
 		} catch {
 			return { kind: 'failed', reason: 'internal' };
 		}
 	}
 
 	private async execute(): Promise<SyncAllResult> {
+		if (!this.isLifecycleCurrent())
+			return { kind: 'interrupted', outcomes: [] };
 		if (!this.dependencies.isSupportedPlatform())
 			return { kind: 'failed', reason: 'unsupported-platform' };
 
@@ -91,6 +170,12 @@ export class SyncAllApplication {
 		);
 		const outcomes: SyncAllPersonOutcome[] = [];
 		for (let index = 0; index < accountIds.length; index += 1) {
+			if (!this.isLifecycleCurrent())
+				return {
+					kind: 'interrupted',
+					outcomes,
+					unattempted: accountIds.length - index,
+				};
 			const accountId = accountIds[index];
 			if (accountId === undefined)
 				return this.stopForRunFailure(
@@ -153,7 +238,32 @@ export class SyncAllApplication {
 				);
 			}
 			const { result } = execution;
-			outcomes.push({ username: person.username, result });
+			if (execution.interrupted !== undefined)
+				return {
+					kind: 'interrupted',
+					outcomes,
+					unattempted: accountIds.length - index - 1,
+					interruptedPerson: execution.interrupted,
+				};
+			outcomes.push({
+				username: person.username,
+				result,
+				...(execution.providerWideStop === false
+					? {}
+					: { providerWideStop: execution.providerWideStop }),
+				...(execution.providerPolicyBlocked
+					? { providerPolicyBlocked: true }
+					: {}),
+				...(execution.providerObservation === undefined
+					? {}
+					: { providerObservation: execution.providerObservation }),
+			});
+			if (!this.isLifecycleCurrent())
+				return {
+					kind: 'interrupted',
+					outcomes,
+					unattempted: accountIds.length - index - 1,
+				};
 
 			const after = this.readCurrentSettingsSafely();
 			if (after.kind === 'error')
@@ -228,6 +338,10 @@ export class SyncAllApplication {
 		}
 
 		return { kind: 'completed', outcomes };
+	}
+
+	private isLifecycleCurrent(): boolean {
+		return this.dependencies.lifecycle?.isCurrent() ?? true;
 	}
 
 	private readCurrentSettings(): SettingsRead {

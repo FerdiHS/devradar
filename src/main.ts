@@ -10,11 +10,26 @@ import {
 	SettingsApplication,
 	type SettingsRuntimeState,
 } from './application/settings';
-import { createApplicationMutationGuard } from './application/mutation-guard';
+import type { ApplicationMutationGuard } from './application/mutation-guard';
+import {
+	beginHostLifecycle,
+	clearPersistedProviderPolicy,
+	hasPendingGlobalProviderPolicy,
+	hasPendingProviderPolicy,
+	getObsidianHostCoordination,
+	mergePendingProviderPolicy,
+	retainPendingProviderPolicy,
+	type LifecycleToken,
+} from './adapters/obsidian-host-coordination';
+import { ProviderPolicyRecoveryApplication } from './application/provider-policy-recovery';
+import {
+	AutomaticSyncCoordinator,
+	type AutomaticSyncOrigin,
+} from './application/automatic-sync';
 import {
 	SyncOneApplication,
+	type SyncOneApplicationResult,
 	type SyncOneFailureReason,
-	type SyncOneResult,
 } from './application/sync-one';
 import {
 	SyncAllApplication,
@@ -84,10 +99,14 @@ class SyncOnePicker extends FuzzySuggestModal<SyncOnePickerItem> {
 export default class DevRadarPlugin extends Plugin {
 	private persistence!: ObsidianSettingsPersistence;
 	private settingsApplication!: SettingsApplication;
+	private providerPolicyRecoveryApplication!: ProviderPolicyRecoveryApplication;
 	private followApplication!: FollowApplication;
 	private followManagementApplication!: FollowManagementApplication;
 	private syncOneApplication!: SyncOneApplication;
 	private syncAllApplication!: SyncAllApplication;
+	private automaticSyncCoordinator!: AutomaticSyncCoordinator;
+	private mutationGuard!: ApplicationMutationGuard;
+	private lifecycle?: LifecycleToken;
 	private syncPending = false;
 
 	async onload(): Promise<void> {
@@ -106,13 +125,32 @@ export default class DevRadarPlugin extends Plugin {
 			},
 			() => new Date().toISOString(),
 		);
-		const mutationGuard = createApplicationMutationGuard();
+		const hostCoordination = getObsidianHostCoordination(this.app);
+		const lifecycle = beginHostLifecycle(hostCoordination);
+		this.lifecycle = lifecycle;
+		const mutationGuard = hostCoordination.mutationGuard;
+		this.mutationGuard = mutationGuard;
 		this.settingsApplication = new SettingsApplication(
 			Platform.isMobile ? undefined : this.persistence,
 			(message) => window.confirm(message),
 			mutationGuard,
 		);
+		this.providerPolicyRecoveryApplication =
+			new ProviderPolicyRecoveryApplication(
+				this.settingsApplication,
+				mutationGuard,
+				{
+					mergeInto: (settings) =>
+						mergePendingProviderPolicy(hostCoordination, settings),
+					clearPersisted: (settings) =>
+						clearPersistedProviderPolicy(
+							hostCoordination,
+							settings,
+						),
+				},
+			);
 		await this.settingsApplication.load();
+		await this.providerPolicyRecoveryApplication.reconcile();
 		const github = new GitHubAdapter({
 			pluginVersion: this.manifest.version,
 			transport: createObsidianGitHubTransport(this.manifest.version),
@@ -126,7 +164,16 @@ export default class DevRadarPlugin extends Plugin {
 			github,
 			notes,
 			mutationGuard,
+			lifecycle,
 			now: () => new Date().toISOString(),
+			hasPendingGlobalProviderPolicy: () =>
+				hasPendingGlobalProviderPolicy(hostCoordination),
+			retainGlobalProviderPolicy: (notBefore) =>
+				retainPendingProviderPolicy(hostCoordination, undefined, {
+					rateLimitNotBefore: notBefore,
+				}),
+			onPersistedGlobalProviderPolicy: (settings) =>
+				clearPersistedProviderPolicy(hostCoordination, settings),
 		});
 		this.followManagementApplication = new FollowManagementApplication({
 			settings: this.settingsApplication,
@@ -141,6 +188,21 @@ export default class DevRadarPlugin extends Plugin {
 			notes,
 			now: () => new Date().toISOString(),
 			isSupportedPlatform: () => !isMobilePlatform(),
+			lifecycle,
+			hasPendingProviderPolicy: (githubAccountId) =>
+				hasPendingProviderPolicy(
+					hostCoordination,
+					Date.now(),
+					githubAccountId,
+				),
+			hasPendingGlobalProviderPolicy: () =>
+				hasPendingGlobalProviderPolicy(hostCoordination),
+			retainProviderPolicy: (githubAccountId, policy) =>
+				retainPendingProviderPolicy(
+					hostCoordination,
+					githubAccountId,
+					policy,
+				),
 		});
 		this.syncOneApplication = new SyncOneApplication(
 			{
@@ -159,6 +221,15 @@ export default class DevRadarPlugin extends Plugin {
 			mutationGuard,
 			now: () => new Date().toISOString(),
 			isSupportedPlatform: () => !isMobilePlatform(),
+			lifecycle,
+		});
+		this.automaticSyncCoordinator = new AutomaticSyncCoordinator({
+			settings: this.settingsApplication,
+			syncAll: this.syncAllApplication,
+			mutationGuard,
+			lifecycle,
+			now: () => new Date().toISOString(),
+			isSupportedPlatform: () => !isMobilePlatform(),
 		});
 		this.addCommand({
 			id: 'sync-one-followed-person',
@@ -173,6 +244,10 @@ export default class DevRadarPlugin extends Plugin {
 		this.addSettingTab(new DevRadarSettingTab(this.app, this, this));
 	}
 
+	onunload(): void {
+		this.lifecycle?.invalidate();
+	}
+
 	getSettingsState(): SettingsRuntimeState {
 		return this.settingsApplication.getSettingsState();
 	}
@@ -183,10 +258,12 @@ export default class DevRadarPlugin extends Plugin {
 
 	async retrySettingsLoad(): Promise<void> {
 		await this.settingsApplication.retrySettingsLoad();
+		await this.providerPolicyRecoveryApplication.reconcile();
 	}
 
 	async resetSettings(): Promise<void> {
 		await this.settingsApplication.resetSettings();
+		await this.providerPolicyRecoveryApplication.reconcile();
 	}
 
 	async saveActivityFamilies(
@@ -235,6 +312,12 @@ export default class DevRadarPlugin extends Plugin {
 			githubAccountId,
 			draftPath,
 		);
+	}
+
+	async triggerAutomaticSync(
+		origin: AutomaticSyncOrigin,
+	): Promise<import('./application/automatic-sync').AutomaticTriggerResult> {
+		return this.automaticSyncCoordinator.trigger(origin);
 	}
 
 	private startSyncOne(): void {
@@ -331,7 +414,27 @@ function isMobilePlatform(): boolean {
 	return Platform.isMobileApp;
 }
 
-function showSyncOneResult(result: SyncOneResult): void {
+function showSyncOneResult(result: SyncOneApplicationResult): void {
+	if (result.kind === 'interrupted') return;
+	if (result.kind === 'busy') {
+		new Notice('A sync is already in progress.');
+		return;
+	}
+	if (result.kind === 'condition-tracking-failure') {
+		const outcome = result.result;
+		const summary =
+			outcome.kind === 'updated'
+				? "updated the person's note"
+				: outcome.kind === 'unchanged'
+					? 'found no changes'
+					: outcome.kind === 'skipped'
+						? 'was skipped because GitHub policy is active'
+						: `failed: ${syncFailureDescription(outcome.reason)}`;
+		new Notice(
+			`Sync one ${summary}, but condition status could not be saved. Settings need recovery.`,
+		);
+		return;
+	}
 	if (result.kind === 'updated') {
 		new Notice("Sync one updated the person's note.");
 		return;
@@ -359,8 +462,17 @@ function showSyncOneResult(result: SyncOneResult): void {
 }
 
 function showSyncAllResult(result: SyncAllResult): void {
+	if (result.kind === 'interrupted') return;
+	if (result.kind === 'busy') {
+		new Notice('A sync is already in progress.');
+		return;
+	}
 	if (result.kind === 'empty') {
 		new Notice('No followed people are available to sync.');
+		if (result.conditionTrackingFailure)
+			new Notice(
+				'Condition status could not be saved. Settings need recovery.',
+			);
 		return;
 	}
 	if (result.kind === 'failed') {
@@ -419,6 +531,10 @@ function showSyncAllResult(result: SyncAllResult): void {
 	if (result.stop?.kind === 'run-failure')
 		parts.push(
 			`${result.stop.unattempted} ${result.stop.unattempted === 1 ? 'person was' : 'people were'} not attempted because sync stopped: ${syncAllRunFailureMessage(result.stop.reason)}`,
+		);
+	if (result.conditionTrackingFailure)
+		parts.push(
+			'Condition status could not be saved. Settings need recovery.',
 		);
 	new Notice(parts.join(' '));
 }

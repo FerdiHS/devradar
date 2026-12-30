@@ -46,6 +46,7 @@ export type FollowDraft = {
 
 export type FollowFailureReason =
 	| 'invalid-input'
+	| 'interrupted'
 	| 'settings-not-ready'
 	| 'identity'
 	| 'duplicate'
@@ -74,7 +75,13 @@ type FollowDependencies = {
 	};
 	readonly notes: Pick<NotePersistence, 'prepareAssociation'>;
 	readonly mutationGuard: ApplicationMutationGuard;
+	readonly lifecycle?: Readonly<{ isCurrent: () => boolean }>;
 	readonly now: () => string;
+	readonly hasPendingGlobalProviderPolicy?: () => boolean;
+	readonly retainGlobalProviderPolicy?: (notBefore: string) => void;
+	readonly onPersistedGlobalProviderPolicy?: (
+		settings: DevRadarSettingsV4,
+	) => void;
 };
 
 type PreparedDraft = {
@@ -116,6 +123,7 @@ export class FollowApplication {
 	}
 
 	private async execute(draft: FollowDraft): Promise<FollowResult> {
+		if (!this.isLifecycleCurrent()) return failed('interrupted');
 		const state = this.dependencies.settings.getSettingsState();
 		if (state.kind !== 'ready') return failed('settings-not-ready');
 
@@ -125,21 +133,28 @@ export class FollowApplication {
 		if (!prepared.ok) return failed('invalid-input');
 		if (isBlockedByPolicy(state, currentInstant))
 			return { kind: 'skipped', reason: 'provider-policy' };
+		if (this.dependencies.hasPendingGlobalProviderPolicy?.())
+			return { kind: 'skipped', reason: 'provider-policy' };
 
 		let identityResult: GitHubIdentityResult;
 		try {
 			identityResult = await this.dependencies.github.resolveIdentity({
 				username: prepared.value.username,
 				globalPolicy: state.settings.githubRequestPolicy,
+				isLifecycleCurrent: () => this.isLifecycleCurrent(),
 			});
 		} catch {
+			if (!this.isLifecycleCurrent()) return failed('interrupted');
 			return failed('internal');
 		}
 
+		const policy = mergePolicy(state.settings, identityResult.policy);
+		if (!this.isLifecycleCurrent()) return this.interruptWithPolicy(policy);
+		if (identityResult.kind === 'interrupted')
+			return this.interruptWithPolicy(policy);
 		if (identityResult.kind === 'no-request')
 			return { kind: 'skipped', reason: 'provider-policy' };
 
-		const policy = mergePolicy(state.settings, identityResult.policy);
 		if (identityResult.kind !== 'success')
 			return this.finishPreAssociationFailure(policy, 'identity');
 
@@ -170,8 +185,11 @@ export class FollowApplication {
 				associationTransform(personIdentity),
 			);
 		} catch {
+			if (!this.isLifecycleCurrent())
+				return this.interruptWithPolicy(policy);
 			return this.finishPreAssociationFailure(policy, 'internal');
 		}
+		if (!this.isLifecycleCurrent()) return this.interruptWithPolicy(policy);
 		if (noteResult.kind === 'failed')
 			return this.finishPreAssociationFailure(policy, 'note');
 
@@ -186,7 +204,10 @@ export class FollowApplication {
 		);
 
 		const saveResult = await this.saveCandidate(candidate);
-		if (saveResult.kind !== 'saved') return failed('persistence');
+		if (saveResult.kind !== 'saved') {
+			this.retainGlobalProviderPolicy(policy);
+			return failed('persistence');
+		}
 		return {
 			kind: 'followed',
 			identity: {
@@ -197,6 +218,60 @@ export class FollowApplication {
 		};
 	}
 
+	private isLifecycleCurrent(): boolean {
+		return this.dependencies.lifecycle?.isCurrent() ?? true;
+	}
+
+	private async interruptWithPolicy(
+		policy: PolicyMerge,
+	): Promise<FollowResult> {
+		this.retainGlobalProviderPolicy(policy);
+		await this.persistLateGlobalProviderPolicy(
+			policy.material
+				? policy.settings.githubRequestPolicy?.rateLimitNotBefore
+				: undefined,
+		);
+		return failed('interrupted');
+	}
+
+	private async persistLateGlobalProviderPolicy(
+		observedBoundary: string | undefined,
+	): Promise<void> {
+		if (observedBoundary === undefined) return;
+		const validated = validateCanonicalPluginTimestamp(observedBoundary);
+		if (!validated.ok) return;
+		try {
+			const runtime = this.dependencies.settings.getSettingsState();
+			if (runtime.kind !== 'ready') return;
+			const currentBoundary =
+				runtime.settings.githubRequestPolicy?.rateLimitNotBefore;
+			if (
+				currentBoundary !== undefined &&
+				currentBoundary >= validated.value
+			) {
+				this.dependencies.onPersistedGlobalProviderPolicy?.(
+					runtime.settings,
+				);
+				return;
+			}
+			const candidate: DevRadarSettingsV4 = {
+				...runtime.settings,
+				githubRequestPolicy: {
+					...(runtime.settings.githubRequestPolicy ?? {}),
+					rateLimitNotBefore: validated.value,
+				},
+			};
+			const saved =
+				await this.dependencies.settings.saveCandidateWithinMutation(
+					candidate,
+				);
+			if (saved.kind !== 'saved') return;
+			this.dependencies.onPersistedGlobalProviderPolicy?.(saved.settings);
+		} catch {
+			// The pending policy was retained before this best-effort save.
+		}
+	}
+
 	private async finishPreAssociationFailure(
 		policy: PolicyMerge,
 		reason: FollowFailureReason,
@@ -204,7 +279,19 @@ export class FollowApplication {
 		if (!policy.material) return failed(reason);
 		const saved =
 			(await this.saveCandidate(policy.settings)).kind === 'saved';
+		if (!saved) this.retainGlobalProviderPolicy(policy);
 		return saved ? failed(reason) : failed('persistence');
+	}
+
+	private retainGlobalProviderPolicy(policy: PolicyMerge): void {
+		const notBefore =
+			policy.settings.githubRequestPolicy?.rateLimitNotBefore;
+		if (!policy.material || notBefore === undefined) return;
+		try {
+			this.dependencies.retainGlobalProviderPolicy?.(notBefore);
+		} catch {
+			// Keep the Follow result if host coordination is unavailable.
+		}
 	}
 
 	private async saveCandidate(
