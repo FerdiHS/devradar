@@ -149,14 +149,9 @@ export class FollowApplication {
 		}
 
 		const policy = mergePolicy(state.settings, identityResult.policy);
-		if (!this.isLifecycleCurrent()) {
-			this.retainGlobalProviderPolicy(policy);
-			await this.persistLateGlobalProviderPolicy(
-				identityResult.policy.rateLimitNotBefore,
-			);
-			return failed('interrupted');
-		}
-		if (identityResult.kind === 'interrupted') return failed('interrupted');
+		if (!this.isLifecycleCurrent()) return this.interruptWithPolicy(policy);
+		if (identityResult.kind === 'interrupted')
+			return this.interruptWithPolicy(policy);
 		if (identityResult.kind === 'no-request')
 			return { kind: 'skipped', reason: 'provider-policy' };
 
@@ -190,16 +185,11 @@ export class FollowApplication {
 				associationTransform(personIdentity),
 			);
 		} catch {
-			if (!this.isLifecycleCurrent()) {
-				this.retainGlobalProviderPolicy(policy);
-				return failed('interrupted');
-			}
+			if (!this.isLifecycleCurrent())
+				return this.interruptWithPolicy(policy);
 			return this.finishPreAssociationFailure(policy, 'internal');
 		}
-		if (!this.isLifecycleCurrent()) {
-			this.retainGlobalProviderPolicy(policy);
-			return failed('interrupted');
-		}
+		if (!this.isLifecycleCurrent()) return this.interruptWithPolicy(policy);
 		if (noteResult.kind === 'failed')
 			return this.finishPreAssociationFailure(policy, 'note');
 
@@ -232,15 +222,27 @@ export class FollowApplication {
 		return this.dependencies.lifecycle?.isCurrent() ?? true;
 	}
 
+	private async interruptWithPolicy(
+		policy: PolicyMerge,
+	): Promise<FollowResult> {
+		this.retainGlobalProviderPolicy(policy);
+		await this.persistLateGlobalProviderPolicy(
+			policy.material
+				? policy.settings.githubRequestPolicy?.rateLimitNotBefore
+				: undefined,
+		);
+		return failed('interrupted');
+	}
+
 	private async persistLateGlobalProviderPolicy(
 		observedBoundary: string | undefined,
-	): Promise<boolean> {
-		if (observedBoundary === undefined) return true;
+	): Promise<void> {
+		if (observedBoundary === undefined) return;
 		const validated = validateCanonicalPluginTimestamp(observedBoundary);
-		if (!validated.ok) return true;
+		if (!validated.ok) return;
 		try {
 			const runtime = this.dependencies.settings.getSettingsState();
-			if (runtime.kind !== 'ready') return false;
+			if (runtime.kind !== 'ready') return;
 			const currentBoundary =
 				runtime.settings.githubRequestPolicy?.rateLimitNotBefore;
 			if (
@@ -250,7 +252,7 @@ export class FollowApplication {
 				this.dependencies.onPersistedGlobalProviderPolicy?.(
 					runtime.settings,
 				);
-				return true;
+				return;
 			}
 			const candidate: DevRadarSettingsV4 = {
 				...runtime.settings,
@@ -263,11 +265,10 @@ export class FollowApplication {
 				await this.dependencies.settings.saveCandidateWithinMutation(
 					candidate,
 				);
-			if (saved.kind !== 'saved') return false;
+			if (saved.kind !== 'saved') return;
 			this.dependencies.onPersistedGlobalProviderPolicy?.(saved.settings);
-			return true;
 		} catch {
-			return false;
+			// The pending policy was retained before this best-effort save.
 		}
 	}
 

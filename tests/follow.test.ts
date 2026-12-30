@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { FollowApplication, type FollowDraft } from '../src/application/follow';
-import { GitHubAdapter } from '../src/adapters/github';
+import {
+	GitHubAdapter,
+	type GitHubTransportResponse,
+} from '../src/adapters/github';
 import {
 	clearPersistedProviderPolicy,
 	getObsidianHostCoordination,
@@ -216,9 +219,16 @@ function followApp(
 }
 
 describe('FollowApplication', () => {
-	it.each(['saved', 'write-failure'] as const)(
-		'persists a rate-limit boundary after unload and retains it on %s',
-		async (saveKind) => {
+	it.each([
+		['identity', 'saved'],
+		['identity', 'write-failure'],
+		['note-completion', 'saved'],
+		['note-completion', 'write-failure'],
+		['note-exception', 'saved'],
+		['note-exception', 'write-failure'],
+	] as const)(
+		'persists a rate-limit boundary after unload during %s with %s persistence',
+		async (unloadStage, saveKind) => {
 			const initial = settings();
 			const hostCoordination = getObsidianHostCoordination({});
 			let current = true;
@@ -245,17 +255,40 @@ describe('FollowApplication', () => {
 			await settingsApplication.load();
 			const github = new GitHubAdapter({
 				pluginVersion: '0.2.0-test',
-				transport: async () => {
-					current = false;
+				transport: async (): Promise<GitHubTransportResponse> => {
+					if (unloadStage === 'identity') {
+						current = false;
+						return {
+							status: 429,
+							headers: { 'retry-after': '600' },
+							json: { message: 'rate limited' },
+						};
+					}
 					return {
-						status: 429,
-						headers: { 'retry-after': '600' },
-						json: { message: 'rate limited' },
+						status: 200,
+						headers: {
+							'x-ratelimit-remaining': '0',
+							'x-ratelimit-reset': String(
+								(Date.parse(NOW) + 600_000) / 1000,
+							),
+						},
+						json: {
+							login: 'octocat',
+							id: 42,
+							type: 'User',
+						},
 					};
 				},
 				now: () => Date.parse(NOW),
 			});
 			const notes = fakeNotes();
+			if (unloadStage !== 'identity')
+				notes.prepareAssociation.mockImplementation(async () => {
+					current = false;
+					if (unloadStage === 'note-exception')
+						throw new Error('note preparation ended after unload');
+					return { kind: 'created' };
+				});
 			const app = new FollowApplication({
 				settings: settingsApplication,
 				github,
@@ -282,8 +315,11 @@ describe('FollowApplication', () => {
 				kind: 'failed',
 				reason: 'interrupted',
 			});
-			expect(notes.prepareAssociation).not.toHaveBeenCalled();
+			expect(notes.prepareAssociation).toHaveBeenCalledTimes(
+				unloadStage === 'identity' ? 0 : 1,
+			);
 			expect(saves).toHaveLength(1);
+			expect(saves[0]?.followedPeople).toEqual(initial.followedPeople);
 			const boundary = new Date(Date.parse(NOW) + 600_000).toISOString();
 			expect(saves[0]?.githubRequestPolicy?.rateLimitNotBefore).toBe(
 				boundary,
