@@ -415,6 +415,15 @@ export function mapSyncAllResultToStatus(
 				: 0;
 		stop = { kind, skippedCount };
 	}
+	if (
+		hasRateLimit &&
+		(stop === undefined || stop.kind === 'provider-policy')
+	) {
+		stop = {
+			kind: 'provider-rate-limit',
+			skippedCount: stop?.kind === 'provider-policy' ? stop.skippedCount : 0,
+		};
+	}
 	if (stop && 'kind' in stop && stop.kind.startsWith('provider')) {
 		const nextPermittedAt = latestFutureBoundary(policies, now);
 		if (nextPermittedAt !== undefined) stop = { ...stop, nextPermittedAt };

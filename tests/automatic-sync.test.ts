@@ -177,6 +177,41 @@ describe('automatic sync coordination', () => {
 		});
 	});
 
+	it('records quota exhaustion from a successful final person as a provider stop', () => {
+		const status = mapSyncAllResultToStatus(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			'startup',
+			5,
+			CANONICAL_NOW,
+			CANONICAL_NOW,
+		);
+
+		expect(status).toMatchObject({
+			result: 'updated',
+			updatedCount: 1,
+			conditions: ['provider-rate-limit'],
+			stop: {
+				kind: 'provider-rate-limit',
+				skippedCount: 0,
+				nextPermittedAt: RATE_LIMIT,
+			},
+		});
+	});
+
 	it('records global policy-only skips with a boundary and no warning condition', () => {
 		const status = mapSyncAllResultToStatus(
 			{
