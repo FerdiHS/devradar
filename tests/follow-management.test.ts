@@ -57,6 +57,7 @@ function harness(
 		confirm?: (message: string) => boolean;
 		save?: (candidate: DevRadarSettingsV4) => Promise<SettingsSaveResult>;
 		notePreparation?: NotePreparationResult | 'throw';
+		onPrepare?: () => void;
 		guard?: ReturnType<typeof createApplicationMutationGuard>;
 		lifecycle?: Readonly<{ isCurrent: () => boolean }>;
 		now?: () => string;
@@ -102,6 +103,7 @@ function harness(
 						path,
 						`${noteContents.get(path) ?? ''}\nmanaged section initialized`,
 					);
+				options.onPrepare?.();
 				return result;
 			},
 		),
@@ -561,6 +563,30 @@ describe('FollowManagementApplication.changeTrackingStart', () => {
 });
 
 describe('FollowManagementApplication.changeNotePath', () => {
+	it('does not save after unload during destination preparation', async () => {
+		let current = true;
+		const view = harness(settings(), {
+			lifecycle: { isCurrent: () => current },
+			notePreparation: { kind: 'created' },
+			onPrepare: () => {
+				current = false;
+			},
+		});
+
+		await expect(
+			view.app.changeNotePath('42', 'People/new-octocat.md'),
+		).resolves.toMatchObject({
+			kind: 'failed',
+			reason: 'interrupted',
+			preparedDestination: {
+				previousPath: 'People/octocat.md',
+				preparedPath: 'People/new-octocat.md',
+			},
+		});
+		expect(view.save).not.toHaveBeenCalled();
+		expect(view.noteContents.has('People/new-octocat.md')).toBe(true);
+	});
+
 	it.each(['created', 'initialized', 'reused'] as const)(
 		'prepares a %s destination before saving only the selected path change',
 		async (disposition) => {
