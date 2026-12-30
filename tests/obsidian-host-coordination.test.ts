@@ -161,7 +161,7 @@ describe('Obsidian host coordination', () => {
 		expect(host.pendingProviderPolicy).toBeUndefined();
 	});
 
-	it('keeps unpersisted boundaries when the candidate does not contain their account', () => {
+	it('drops an orphaned polling boundary after its account is no longer followed', () => {
 		const host = getObsidianHostCoordination({});
 		const now = Date.parse('2026-12-29T06:00:00.000Z');
 		retainPendingProviderPolicy(
@@ -174,7 +174,33 @@ describe('Obsidian host coordination', () => {
 
 		expect(mergePendingProviderPolicy(host, settings, now)).toBeUndefined();
 		clearPersistedProviderPolicy(host, settings, now);
-		expect(hasPendingProviderPolicy(host, now)).toBe(true);
+		expect(hasPendingProviderPolicy(host, now)).toBe(false);
+	});
+
+	it('retains the current account boundary after dropping an orphaned one', () => {
+		const host = getObsidianHostCoordination({});
+		const now = Date.parse('2026-12-29T06:00:00.000Z');
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{ pollNotBefore: '2026-12-29T06:10:00.000Z' },
+			now,
+		);
+		clearPersistedProviderPolicy(host, createEmptySettingsV4(), now);
+
+		retainPendingProviderPolicy(
+			host,
+			'99',
+			{ pollNotBefore: '2026-12-29T06:20:00.000Z' },
+			now,
+		);
+
+		expect(host.pendingProviderPolicy).toEqual({
+			person: {
+				githubAccountId: '99',
+				pollNotBefore: '2026-12-29T06:20:00.000Z',
+			},
+		});
 	});
 
 	it('gates only the person with a pending polling boundary', () => {

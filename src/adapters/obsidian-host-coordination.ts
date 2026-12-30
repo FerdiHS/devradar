@@ -234,6 +234,7 @@ export function clearPersistedProviderPolicy(
 	const persistedPoll = persistedPerson?.syncState.github.pollNotBefore;
 	const keepPerson =
 		pollNotBefore !== undefined &&
+		persistedPerson !== undefined &&
 		(persistedPoll === undefined || persistedPoll < pollNotBefore);
 	coordination.pendingProviderPolicy =
 		!keepRateLimit && !keepPerson
