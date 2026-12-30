@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { FollowApplication, type FollowDraft } from '../src/application/follow';
+import { GitHubAdapter } from '../src/adapters/github';
+import {
+	clearPersistedProviderPolicy,
+	getObsidianHostCoordination,
+	hasPendingGlobalProviderPolicy,
+	retainPendingProviderPolicy,
+} from '../src/adapters/obsidian-host-coordination';
 import {
 	createApplicationMutationGuard,
 	type ApplicationMutationGuard,
@@ -184,6 +191,9 @@ function followApp(
 		lifecycle?: Readonly<{ isCurrent: () => boolean }>;
 		hasPendingGlobalProviderPolicy?: () => boolean;
 		retainGlobalProviderPolicy?: (notBefore: string) => void;
+		onPersistedGlobalProviderPolicy?: (
+			settings: DevRadarSettingsV4,
+		) => void;
 	} = {},
 ) {
 	const settingsPort = fakeSettings(initial, options.save);
@@ -199,11 +209,94 @@ function followApp(
 		now: () => NOW,
 		hasPendingGlobalProviderPolicy: options.hasPendingGlobalProviderPolicy,
 		retainGlobalProviderPolicy: options.retainGlobalProviderPolicy,
+		onPersistedGlobalProviderPolicy:
+			options.onPersistedGlobalProviderPolicy,
 	});
 	return { app, settingsPort, github, notes };
 }
 
 describe('FollowApplication', () => {
+	it.each(['saved', 'write-failure'] as const)(
+		'persists a rate-limit boundary after unload and retains it on %s',
+		async (saveKind) => {
+			const initial = settings();
+			const hostCoordination = getObsidianHostCoordination({});
+			let current = true;
+			const saves: DevRadarSettingsV4[] = [];
+			const persistence: SettingsPersistence = {
+				load: async () => ({
+					kind: 'loaded',
+					settings: initial,
+					needsMigration: false,
+				}),
+				save: async (value) => {
+					const candidate = value as DevRadarSettingsV4;
+					saves.push(candidate);
+					return saveKind === 'saved'
+						? { kind: 'saved', settings: candidate }
+						: { kind: 'write-failure' };
+				},
+			};
+			const settingsApplication = new SettingsApplication(
+				persistence,
+				() => true,
+				hostCoordination.mutationGuard,
+			);
+			await settingsApplication.load();
+			const github = new GitHubAdapter({
+				pluginVersion: '0.2.0-test',
+				transport: async () => {
+					current = false;
+					return {
+						status: 429,
+						headers: { 'retry-after': '600' },
+						json: { message: 'rate limited' },
+					};
+				},
+				now: () => Date.parse(NOW),
+			});
+			const notes = fakeNotes();
+			const app = new FollowApplication({
+				settings: settingsApplication,
+				github,
+				notes,
+				mutationGuard: hostCoordination.mutationGuard,
+				lifecycle: { isCurrent: () => current },
+				now: () => NOW,
+				retainGlobalProviderPolicy: (notBefore) =>
+					retainPendingProviderPolicy(
+						hostCoordination,
+						undefined,
+						{ rateLimitNotBefore: notBefore },
+						Date.parse(NOW),
+					),
+				onPersistedGlobalProviderPolicy: (saved) =>
+					clearPersistedProviderPolicy(
+						hostCoordination,
+						saved,
+						Date.parse(NOW),
+					),
+			});
+
+			await expect(app.follow(draft())).resolves.toEqual({
+				kind: 'failed',
+				reason: 'interrupted',
+			});
+			expect(notes.prepareAssociation).not.toHaveBeenCalled();
+			expect(saves).toHaveLength(1);
+			const boundary = new Date(Date.parse(NOW) + 600_000).toISOString();
+			expect(saves[0]?.githubRequestPolicy?.rateLimitNotBefore).toBe(
+				boundary,
+			);
+			expect(
+				hasPendingGlobalProviderPolicy(
+					hostCoordination,
+					Date.parse(NOW),
+				),
+			).toBe(saveKind === 'write-failure');
+		},
+	);
+
 	it('stops after identity returns following lifecycle invalidation', async () => {
 		let current = true;
 		const view = followApp(settings(), identitySuccess(), {

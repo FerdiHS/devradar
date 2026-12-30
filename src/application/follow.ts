@@ -79,6 +79,9 @@ type FollowDependencies = {
 	readonly now: () => string;
 	readonly hasPendingGlobalProviderPolicy?: () => boolean;
 	readonly retainGlobalProviderPolicy?: (notBefore: string) => void;
+	readonly onPersistedGlobalProviderPolicy?: (
+		settings: DevRadarSettingsV4,
+	) => void;
 };
 
 type PreparedDraft = {
@@ -148,6 +151,9 @@ export class FollowApplication {
 		const policy = mergePolicy(state.settings, identityResult.policy);
 		if (!this.isLifecycleCurrent()) {
 			this.retainGlobalProviderPolicy(policy);
+			await this.persistLateGlobalProviderPolicy(
+				identityResult.policy.rateLimitNotBefore,
+			);
 			return failed('interrupted');
 		}
 		if (identityResult.kind === 'interrupted') return failed('interrupted');
@@ -224,6 +230,45 @@ export class FollowApplication {
 
 	private isLifecycleCurrent(): boolean {
 		return this.dependencies.lifecycle?.isCurrent() ?? true;
+	}
+
+	private async persistLateGlobalProviderPolicy(
+		observedBoundary: string | undefined,
+	): Promise<boolean> {
+		if (observedBoundary === undefined) return true;
+		const validated = validateCanonicalPluginTimestamp(observedBoundary);
+		if (!validated.ok) return true;
+		try {
+			const runtime = this.dependencies.settings.getSettingsState();
+			if (runtime.kind !== 'ready') return false;
+			const currentBoundary =
+				runtime.settings.githubRequestPolicy?.rateLimitNotBefore;
+			if (
+				currentBoundary !== undefined &&
+				currentBoundary >= validated.value
+			) {
+				this.dependencies.onPersistedGlobalProviderPolicy?.(
+					runtime.settings,
+				);
+				return true;
+			}
+			const candidate: DevRadarSettingsV4 = {
+				...runtime.settings,
+				githubRequestPolicy: {
+					...(runtime.settings.githubRequestPolicy ?? {}),
+					rateLimitNotBefore: validated.value,
+				},
+			};
+			const saved =
+				await this.dependencies.settings.saveCandidateWithinMutation(
+					candidate,
+				);
+			if (saved.kind !== 'saved') return false;
+			this.dependencies.onPersistedGlobalProviderPolicy?.(saved.settings);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	private async finishPreAssociationFailure(

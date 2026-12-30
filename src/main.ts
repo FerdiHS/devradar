@@ -156,6 +156,8 @@ export default class DevRadarPlugin extends Plugin {
 				retainPendingProviderPolicy(hostCoordination, undefined, {
 					rateLimitNotBefore: notBefore,
 				}),
+			onPersistedGlobalProviderPolicy: (settings) =>
+				clearPersistedProviderPolicy(hostCoordination, settings),
 		});
 		this.followManagementApplication = new FollowManagementApplication({
 			settings: this.settingsApplication,
