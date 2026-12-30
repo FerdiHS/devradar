@@ -157,6 +157,29 @@ describe('GitHub adapter request and identity boundaries', () => {
 		expect(requests).toBe(1);
 	});
 
+	it('does not retry identity lookup after lifecycle invalidation', async () => {
+		let current = true;
+		let requests = 0;
+		const result = await new GitHubAdapter({
+			pluginVersion: '0.2.0-test',
+			transport: async () => {
+				requests += 1;
+				current = false;
+				return response({}, { status: 500 });
+			},
+			now: () => NOW,
+		}).resolveIdentity({
+			username: USERNAME,
+			isLifecycleCurrent: () => current,
+		});
+
+		expect(result).toMatchObject({
+			kind: 'interrupted',
+			requestAttempted: true,
+		});
+		expect(requests).toBe(1);
+	});
+
 	it('does not start another Events page or Pull Request details after unload', async () => {
 		let current = true;
 		const requests: GitHubTransportRequest[] = [];

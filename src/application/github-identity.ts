@@ -8,6 +8,7 @@ export type GitHubIdentity = {
 export type GitHubIdentityRequest = {
 	readonly username: string;
 	readonly globalPolicy?: GitHubRequestPolicyV1;
+	readonly isLifecycleCurrent?: () => boolean;
 };
 
 export type GitHubPolicyObservation = {
@@ -35,6 +36,11 @@ export type GitHubIdentityResult =
 	  }
 	| {
 			readonly kind: 'provider-failure';
+			readonly requestAttempted: boolean;
+			readonly policy: GitHubPolicyObservation;
+	  }
+	| {
+			readonly kind: 'interrupted';
 			readonly requestAttempted: boolean;
 			readonly policy: GitHubPolicyObservation;
 	  };

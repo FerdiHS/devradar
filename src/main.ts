@@ -148,6 +148,7 @@ export default class DevRadarPlugin extends Plugin {
 			github,
 			notes,
 			mutationGuard,
+			lifecycle,
 			now: () => new Date().toISOString(),
 			hasPendingGlobalProviderPolicy: () =>
 				hasPendingGlobalProviderPolicy(hostCoordination),

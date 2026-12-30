@@ -1267,16 +1267,23 @@ export class GitHubAdapter {
 
 		const url = `${API_ORIGIN}/users/${input.username}`;
 		let retryUsed = false;
+		let requestAttempted = false;
 		let response: GitHubTransportResponse | undefined;
 		let responseObservation: ResponseObservation | undefined;
 		let responseTime: number | undefined;
+		const isLifecycleCurrent = input.isLifecycleCurrent ?? (() => true);
 		while (response === undefined) {
+			if (!isLifecycleCurrent())
+				return resultInterrupted(state, requestAttempted);
 			try {
+				requestAttempted = true;
 				response = await this.transport({
 					url,
 					headers: REQUEST_HEADERS(this.pluginVersion),
 				});
 			} catch (error) {
+				if (!isLifecycleCurrent())
+					return resultInterrupted(state, requestAttempted);
 				if (error instanceof GitHubTransportContractError)
 					return resultProviderFailure(
 						failure('transport-contract', error.message),
@@ -1322,6 +1329,8 @@ export class GitHubAdapter {
 			responseObservation ??
 			observeResponse(response, responseTime, state);
 		const observedState = observation.boundary;
+		if (!isLifecycleCurrent())
+			return resultInterrupted(observedState, requestAttempted);
 		if (response.status !== 200) {
 			const classified = classifyUnexpectedResponse(
 				response,

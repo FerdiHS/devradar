@@ -46,6 +46,7 @@ export type FollowDraft = {
 
 export type FollowFailureReason =
 	| 'invalid-input'
+	| 'interrupted'
 	| 'settings-not-ready'
 	| 'identity'
 	| 'duplicate'
@@ -74,6 +75,7 @@ type FollowDependencies = {
 	};
 	readonly notes: Pick<NotePersistence, 'prepareAssociation'>;
 	readonly mutationGuard: ApplicationMutationGuard;
+	readonly lifecycle?: Readonly<{ isCurrent: () => boolean }>;
 	readonly now: () => string;
 	readonly hasPendingGlobalProviderPolicy?: () => boolean;
 	readonly retainGlobalProviderPolicy?: (notBefore: string) => void;
@@ -118,6 +120,7 @@ export class FollowApplication {
 	}
 
 	private async execute(draft: FollowDraft): Promise<FollowResult> {
+		if (!this.isLifecycleCurrent()) return failed('interrupted');
 		const state = this.dependencies.settings.getSettingsState();
 		if (state.kind !== 'ready') return failed('settings-not-ready');
 
@@ -135,15 +138,22 @@ export class FollowApplication {
 			identityResult = await this.dependencies.github.resolveIdentity({
 				username: prepared.value.username,
 				globalPolicy: state.settings.githubRequestPolicy,
+				isLifecycleCurrent: () => this.isLifecycleCurrent(),
 			});
 		} catch {
+			if (!this.isLifecycleCurrent()) return failed('interrupted');
 			return failed('internal');
 		}
 
+		const policy = mergePolicy(state.settings, identityResult.policy);
+		if (!this.isLifecycleCurrent()) {
+			this.retainGlobalProviderPolicy(policy);
+			return failed('interrupted');
+		}
+		if (identityResult.kind === 'interrupted') return failed('interrupted');
 		if (identityResult.kind === 'no-request')
 			return { kind: 'skipped', reason: 'provider-policy' };
 
-		const policy = mergePolicy(state.settings, identityResult.policy);
 		if (identityResult.kind !== 'success')
 			return this.finishPreAssociationFailure(policy, 'identity');
 
@@ -174,7 +184,15 @@ export class FollowApplication {
 				associationTransform(personIdentity),
 			);
 		} catch {
+			if (!this.isLifecycleCurrent()) {
+				this.retainGlobalProviderPolicy(policy);
+				return failed('interrupted');
+			}
 			return this.finishPreAssociationFailure(policy, 'internal');
+		}
+		if (!this.isLifecycleCurrent()) {
+			this.retainGlobalProviderPolicy(policy);
+			return failed('interrupted');
 		}
 		if (noteResult.kind === 'failed')
 			return this.finishPreAssociationFailure(policy, 'note');
@@ -202,6 +220,10 @@ export class FollowApplication {
 			},
 			noteDisposition: noteResult.kind,
 		};
+	}
+
+	private isLifecycleCurrent(): boolean {
+		return this.dependencies.lifecycle?.isCurrent() ?? true;
 	}
 
 	private async finishPreAssociationFailure(

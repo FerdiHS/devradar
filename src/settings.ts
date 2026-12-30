@@ -1730,6 +1730,8 @@ function followStatus(result: FollowResult): string {
 	switch (result.reason) {
 		case 'invalid-input':
 			return 'Follow could not start because the input is invalid.';
+		case 'interrupted':
+			return 'Follow stopped because the plugin was unloaded.';
 		case 'settings-not-ready':
 			return 'Follow is unavailable until settings recovery succeeds.';
 		case 'identity':

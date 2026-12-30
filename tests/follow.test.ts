@@ -181,6 +181,7 @@ function followApp(
 		notes?: ReturnType<typeof fakeNotes>;
 		save?: (candidate: DevRadarSettingsV4) => SettingsSaveResult;
 		mutationGuard?: ApplicationMutationGuard;
+		lifecycle?: Readonly<{ isCurrent: () => boolean }>;
 		hasPendingGlobalProviderPolicy?: () => boolean;
 		retainGlobalProviderPolicy?: (notBefore: string) => void;
 	} = {},
@@ -194,6 +195,7 @@ function followApp(
 		notes,
 		mutationGuard:
 			options.mutationGuard ?? createApplicationMutationGuard(),
+		lifecycle: options.lifecycle,
 		now: () => NOW,
 		hasPendingGlobalProviderPolicy: options.hasPendingGlobalProviderPolicy,
 		retainGlobalProviderPolicy: options.retainGlobalProviderPolicy,
@@ -202,6 +204,44 @@ function followApp(
 }
 
 describe('FollowApplication', () => {
+	it('stops after identity returns following lifecycle invalidation', async () => {
+		let current = true;
+		const view = followApp(settings(), identitySuccess(), {
+			lifecycle: { isCurrent: () => current },
+		});
+		view.github.resolveIdentity.mockImplementation(async () => {
+			current = false;
+			return identitySuccess();
+		});
+
+		await expect(view.app.follow(draft())).resolves.toEqual({
+			kind: 'failed',
+			reason: 'interrupted',
+		});
+		expect(view.notes.prepareAssociation).not.toHaveBeenCalled();
+		expect(view.settingsPort.saveCandidate).not.toHaveBeenCalled();
+	});
+
+	it('does not save Follow settings when lifecycle ends during note preparation', async () => {
+		let current = true;
+		const notes = fakeNotes();
+		notes.prepareAssociation.mockImplementation(async () => {
+			current = false;
+			return { kind: 'created' };
+		});
+		const view = followApp(settings(), identitySuccess(), {
+			notes,
+			lifecycle: { isCurrent: () => current },
+		});
+
+		await expect(view.app.follow(draft())).resolves.toEqual({
+			kind: 'failed',
+			reason: 'interrupted',
+		});
+		expect(notes.prepareAssociation).toHaveBeenCalledOnce();
+		expect(view.settingsPort.saveCandidate).not.toHaveBeenCalled();
+	});
+
 	it('persists a complete candidate and activates only after saving', async () => {
 		const base = settings();
 		const initial = {
