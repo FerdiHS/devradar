@@ -1,4 +1,7 @@
 import type { ApplicationMutationGuard } from './mutation-guard';
+import type { AutomaticSyncCondition } from '../domain/settings';
+import type { SettingsAuthority } from './settings';
+import { resolvedProviderConditions } from './sync-evidence';
 import {
 	SyncPersonExecutor,
 	type SyncOneResult,
@@ -15,6 +18,10 @@ export type {
 
 export type SyncOneDependencies = SyncPersonDependencies & {
 	readonly mutationGuard: ApplicationMutationGuard;
+	readonly settings: SyncPersonDependencies['settings'] &
+		Partial<
+			Pick<SettingsAuthority, 'applyResolvedConditionsWithinMutation'>
+		>;
 };
 
 export type SyncOneApplicationResult =
@@ -37,8 +44,23 @@ export class SyncOneApplication {
 		selection: SyncOneSelection,
 	): Promise<SyncOneApplicationResult> {
 		try {
-			const admission = await this.dependencies.mutationGuard.tryRun(() =>
-				this.personExecutor.execute(selection),
+			const admission = await this.dependencies.mutationGuard.tryRun(
+				async () => {
+					const execution =
+						await this.personExecutor.execute(selection);
+					if (execution.interrupted === undefined) {
+						const resolved: AutomaticSyncCondition[] = [
+							'settings-recovery',
+						];
+						resolved.push(
+							...resolvedProviderConditions([execution]),
+						);
+						await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
+							resolved,
+						);
+					}
+					return execution;
+				},
 			);
 			if (admission.kind === 'busy') return { kind: 'busy' };
 			return admission.value.interrupted === undefined

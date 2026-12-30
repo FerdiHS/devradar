@@ -13,6 +13,8 @@ import type {
 	SyncPersonExecution,
 	SyncPersonExecutor,
 } from './sync-person';
+import type { AutomaticSyncCondition } from '../domain/settings';
+import { resolvedProviderConditions } from './sync-evidence';
 
 export type SyncAllFailureReason =
 	| 'unsupported-platform'
@@ -23,6 +25,9 @@ export type SyncAllFailureReason =
 export type SyncAllPersonOutcome = Readonly<{
 	username: string;
 	result: SyncOneResult;
+	providerWideStop?: SyncPersonExecution['providerWideStop'];
+	providerPolicyBlocked?: boolean;
+	providerObservation?: SyncPersonExecution['providerObservation'];
 }>;
 
 export type SyncAllStop =
@@ -53,7 +58,10 @@ export type SyncAllResult =
 	  }>;
 
 export type SyncAllDependencies = {
-	readonly settings: Pick<SettingsAuthority, 'getSettingsState'>;
+	readonly settings: Pick<SettingsAuthority, 'getSettingsState'> &
+		Partial<
+			Pick<SettingsAuthority, 'applyResolvedConditionsWithinMutation'>
+		>;
 	readonly executor: Pick<SyncPersonExecutor, 'execute'>;
 	readonly mutationGuard: ApplicationMutationGuard;
 	readonly now: () => string;
@@ -76,8 +84,37 @@ export class SyncAllApplication {
 
 	async syncAll(): Promise<SyncAllResult> {
 		try {
-			const admission = await this.dependencies.mutationGuard.tryRun(() =>
-				this.execute(),
+			const admission = await this.dependencies.mutationGuard.tryRun(
+				async () => {
+					const result = await this.execute();
+					if (
+						result.kind === 'completed' ||
+						result.kind === 'empty'
+					) {
+						const resolved: AutomaticSyncCondition[] = [
+							'settings-recovery',
+						];
+						if (
+							result.kind === 'empty' ||
+							(result.stop === undefined &&
+								result.outcomes.length > 0 &&
+								result.outcomes.every(
+									(outcome) =>
+										outcome.result.kind === 'updated' ||
+										outcome.result.kind === 'unchanged',
+								))
+						)
+							resolved.push('person-failure');
+						if (result.kind === 'completed')
+							resolved.push(
+								...resolvedProviderConditions(result.outcomes),
+							);
+						await this.dependencies.settings.applyResolvedConditionsWithinMutation?.(
+							resolved,
+						);
+					}
+					return result;
+				},
 			);
 			return admission.kind === 'busy'
 				? { kind: 'busy' }
@@ -191,7 +228,19 @@ export class SyncAllApplication {
 					unattempted: accountIds.length - index - 1,
 					interruptedPerson: execution.interrupted,
 				};
-			outcomes.push({ username: person.username, result });
+			outcomes.push({
+				username: person.username,
+				result,
+				...(execution.providerWideStop === false
+					? {}
+					: { providerWideStop: execution.providerWideStop }),
+				...(execution.providerPolicyBlocked
+					? { providerPolicyBlocked: true }
+					: {}),
+				...(execution.providerObservation === undefined
+					? {}
+					: { providerObservation: execution.providerObservation }),
+			});
 			if (!this.isLifecycleCurrent())
 				return {
 					kind: 'interrupted',

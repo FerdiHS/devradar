@@ -1,5 +1,6 @@
 import type { ApplicationMutationGuard } from '../application/mutation-guard';
 import type { GitHubPolicyObservation } from '../application/github-identity';
+import type { DevRadarSettingsV4 } from '../domain/settings';
 import { createApplicationMutationGuard } from '../application/mutation-guard';
 
 const HOST_COORDINATION_KEY = Symbol.for(
@@ -103,6 +104,7 @@ export function retainPendingProviderPolicy(
 export function hasPendingProviderPolicy(
 	coordination: ObsidianHostCoordination,
 	nowMilliseconds = Date.now(),
+	githubAccountId?: string,
 ): boolean {
 	const current = coordination.pendingProviderPolicy;
 	if (!current) return false;
@@ -129,7 +131,12 @@ export function hasPendingProviderPolicy(
 					},
 				}),
 	};
-	return true;
+	return (
+		rateLimitNotBefore !== undefined ||
+		(githubAccountId === undefined && pollNotBefore !== undefined) ||
+		(current.person?.githubAccountId === githubAccountId &&
+			pollNotBefore !== undefined)
+	);
 }
 
 export function hasPendingGlobalProviderPolicy(
@@ -138,6 +145,110 @@ export function hasPendingGlobalProviderPolicy(
 ): boolean {
 	hasPendingProviderPolicy(coordination, nowMilliseconds);
 	return coordination.pendingProviderPolicy?.rateLimitNotBefore !== undefined;
+}
+
+export function mergePendingProviderPolicy(
+	coordination: ObsidianHostCoordination,
+	settings: DevRadarSettingsV4,
+	nowMilliseconds = Date.now(),
+): DevRadarSettingsV4 | undefined {
+	if (!hasPendingProviderPolicy(coordination, nowMilliseconds))
+		return undefined;
+	const pending = coordination.pendingProviderPolicy;
+	if (!pending) return undefined;
+	let candidate = settings;
+	const rateLimitNotBefore = laterBoundary(
+		settings.githubRequestPolicy?.rateLimitNotBefore,
+		pending.rateLimitNotBefore,
+		nowMilliseconds,
+	);
+	if (
+		rateLimitNotBefore !== settings.githubRequestPolicy?.rateLimitNotBefore
+	) {
+		candidate = {
+			...candidate,
+			githubRequestPolicy: {
+				...(candidate.githubRequestPolicy ?? {}),
+				...(rateLimitNotBefore === undefined
+					? {}
+					: { rateLimitNotBefore }),
+			},
+		};
+	}
+	if (pending.person) {
+		const personIndex = candidate.followedPeople.findIndex(
+			(person) =>
+				person.githubAccountId === pending.person?.githubAccountId,
+		);
+		const person = candidate.followedPeople[personIndex];
+		if (person) {
+			const pollNotBefore = laterBoundary(
+				person.syncState.github.pollNotBefore,
+				pending.person.pollNotBefore,
+				nowMilliseconds,
+			);
+			if (pollNotBefore !== person.syncState.github.pollNotBefore) {
+				const followedPeople = [...candidate.followedPeople];
+				followedPeople[personIndex] = {
+					...person,
+					syncState: {
+						...person.syncState,
+						github: {
+							...(pollNotBefore === undefined
+								? {}
+								: { pollNotBefore }),
+						},
+					},
+				};
+				candidate = { ...candidate, followedPeople };
+			}
+		}
+	}
+	return candidate === settings ? undefined : candidate;
+}
+
+export function clearPersistedProviderPolicy(
+	coordination: ObsidianHostCoordination,
+	settings: DevRadarSettingsV4,
+	nowMilliseconds = Date.now(),
+): void {
+	const pending = coordination.pendingProviderPolicy;
+	if (!pending) return;
+	const rateLimitNotBefore = futureBoundary(
+		pending.rateLimitNotBefore,
+		nowMilliseconds,
+	);
+	const persistedRateLimit = settings.githubRequestPolicy?.rateLimitNotBefore;
+	const keepRateLimit =
+		rateLimitNotBefore !== undefined &&
+		(persistedRateLimit === undefined ||
+			persistedRateLimit < rateLimitNotBefore);
+	const person = pending.person;
+	const pollNotBefore = futureBoundary(
+		person?.pollNotBefore,
+		nowMilliseconds,
+	);
+	const persistedPerson = settings.followedPeople.find(
+		(candidate) => candidate.githubAccountId === person?.githubAccountId,
+	);
+	const persistedPoll = persistedPerson?.syncState.github.pollNotBefore;
+	const keepPerson =
+		pollNotBefore !== undefined &&
+		(persistedPoll === undefined || persistedPoll < pollNotBefore);
+	coordination.pendingProviderPolicy =
+		!keepRateLimit && !keepPerson
+			? undefined
+			: {
+					...(keepRateLimit ? { rateLimitNotBefore } : {}),
+					...(keepPerson && person
+						? {
+								person: {
+									githubAccountId: person.githubAccountId,
+									pollNotBefore,
+								},
+							}
+						: {}),
+				};
 }
 
 function laterBoundary(

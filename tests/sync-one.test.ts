@@ -22,6 +22,7 @@ import type { GitHubPolicyObservation } from '../src/application/github-identity
 import {
 	createEmptyPersonSyncState,
 	createDefaultAutomaticSyncSettings,
+	type CanonicalPluginTimestamp,
 	type DevRadarSettingsV4,
 } from '../src/domain/settings';
 import {
@@ -139,6 +140,10 @@ const dependencies = (
 	const settingsAuthority = {
 		getSettingsState: vi.fn(() => ready(current)),
 		saveCandidateWithinMutation,
+		applyResolvedConditionsWithinMutation: vi.fn(async () => ({
+			kind: 'saved' as const,
+			settings: current,
+		})),
 	};
 	const process = vi.fn(
 		async <T>(
@@ -177,7 +182,14 @@ const dependencies = (
 			.mockReturnValue('2026-08-20T12:01:00.000Z'),
 		isSupportedPlatform: () => true,
 	};
-	return { deps, github, notes, mutationGuard, saveCandidateWithinMutation };
+	return {
+		deps,
+		github,
+		notes,
+		mutationGuard,
+		saveCandidateWithinMutation,
+		settingsAuthority,
+	};
 };
 
 describe('Sync One application', () => {
@@ -375,6 +387,66 @@ describe('Sync One application', () => {
 		expect(execute).not.toHaveBeenCalled();
 	});
 
+	it('resolves provider conditions from an attempted manual Sync One without changing its result', async () => {
+		const fakes = dependencies();
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({ kind: 'unchanged' });
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith([
+			'settings-recovery',
+			'provider-rate-limit',
+			'provider-incompatibility',
+		]);
+	});
+
+	it('does not clear rate-limit condition when a manual response sets a future boundary', async () => {
+		const value = settings({
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				reportedUnresolvedConditions: ['provider-rate-limit'],
+			},
+		});
+		const fakes = dependencies(
+			value,
+			successfulProvider([], {
+				rateLimitNotBefore: '2026-08-20T12:30:00.000Z',
+			}),
+		);
+		const application = new SyncOneApplication(fakes.deps);
+
+		await application.syncOne({ githubAccountId: '583231' });
+
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith([
+			'settings-recovery',
+			'provider-incompatibility',
+		]);
+	});
+
+	it('does not resolve provider conditions from invalid policy evidence', async () => {
+		const fakes = dependencies(settings(), {
+			kind: 'success',
+			requestAttempted: true,
+			data: { activities: [] },
+			policy: {
+				rateLimitNotBefore: 42 as unknown as string,
+			},
+		});
+		const application = new SyncOneApplication(fakes.deps);
+
+		const result = await application.syncOne({ githubAccountId: '583231' });
+
+		expect(result).toEqual({ kind: 'failed', reason: 'configuration' });
+		expect(
+			fakes.settingsAuthority.applyResolvedConditionsWithinMutation,
+		).toHaveBeenCalledWith(['settings-recovery']);
+	});
+
 	it('exposes whether the per-person boundary completed for Sync All', async () => {
 		const executor = new SyncPersonExecutor(dependencies().deps);
 
@@ -382,6 +454,13 @@ describe('Sync One application', () => {
 			result: { kind: 'unchanged' },
 			safeToContinue: true,
 			providerWideStop: false,
+			providerObservation: {
+				requestAttempted: true,
+				policyValid: true,
+				observedAt:
+					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
+				policy: {},
+			},
 		});
 	});
 
@@ -398,6 +477,13 @@ describe('Sync One application', () => {
 			result: { kind: 'failed', reason: 'provider' },
 			safeToContinue: true,
 			providerWideStop: 'incompatibility',
+			providerObservation: {
+				requestAttempted: false,
+				policyValid: true,
+				observedAt:
+					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
+				policy: {},
+			},
 		});
 
 		const application = new SyncOneApplication(fakes.deps, executor);
@@ -419,6 +505,13 @@ describe('Sync One application', () => {
 			result: { kind: 'failed', reason: 'provider' },
 			safeToContinue: true,
 			providerWideStop: 'rate-limit',
+			providerObservation: {
+				requestAttempted: false,
+				policyValid: true,
+				observedAt:
+					'2026-08-20T12:01:00.000Z' as CanonicalPluginTimestamp,
+				policy: {},
+			},
 		});
 	});
 

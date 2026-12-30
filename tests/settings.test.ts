@@ -2403,4 +2403,201 @@ describe('SettingsApplication candidate saves', () => {
 			diagnostic: { kind: 'write-failure' },
 		});
 	});
+
+	it('keeps newer automatic status while applying condition resolution from an older run', async () => {
+		const latestStatus = {
+			observedAt: NOW,
+			triggerSequence: 5,
+			trigger: 'periodic' as const,
+			result: 'updated' as const,
+			updatedCount: 1,
+			unchangedCount: 0,
+			failedCount: 0,
+			skippedCount: 0,
+			unattemptedCount: 0,
+			conditions: [],
+		};
+		const initial: DevRadarSettingsV4 = {
+			...createEmptySettingsV4(),
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				lastAutomaticSync: latestStatus,
+				reportedUnresolvedConditions: [
+					'person-failure',
+					'provider-rate-limit',
+				],
+			},
+		};
+		const saved: DevRadarSettingsV4[] = [];
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				const candidate = value as DevRadarSettingsV4;
+				saved.push(candidate);
+				return { kind: 'saved', settings: candidate };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const result = await settings.applyAutomaticSyncUpdate({
+			status: {
+				observedAt: NOW,
+				triggerSequence: 4,
+				trigger: 'startup',
+				result: 'empty',
+				updatedCount: 0,
+				unchangedCount: 0,
+				failedCount: 0,
+				skippedCount: 0,
+				conditions: [],
+			},
+			resolvedConditions: ['person-failure'],
+		});
+
+		expect(result.kind).toBe('saved');
+		expect(saved).toHaveLength(1);
+		expect(saved[0]?.automaticSync.lastAutomaticSync).toEqual(latestStatus);
+		expect(saved[0]?.automaticSync.reportedUnresolvedConditions).toEqual([
+			'provider-rate-limit',
+		]);
+	});
+
+	it('rejects inconsistent automatic status before persistence', async () => {
+		const saved: DevRadarSettingsV4[] = [];
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: createEmptySettingsV4(),
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				const candidate = value as DevRadarSettingsV4;
+				saved.push(candidate);
+				return { kind: 'saved', settings: candidate };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const result = await settings.applyAutomaticSyncUpdate({
+			status: {
+				observedAt: NOW,
+				triggerSequence: 1,
+				trigger: 'startup',
+				result: 'empty',
+				updatedCount: 1,
+				unchangedCount: 0,
+				failedCount: 0,
+				skippedCount: 0,
+				conditions: [],
+			},
+			resolvedConditions: [],
+		});
+
+		expect(result).toEqual({ kind: 'internal-failure' });
+		expect(saved).toHaveLength(0);
+	});
+
+	it('validates status updates against current settings time, not an older trigger time', async () => {
+		const today = new Date().toISOString().slice(0, 10);
+		const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
+			.toISOString()
+			.slice(0, 10);
+		const initial: DevRadarSettingsV4 = {
+			...createEmptySettingsV4(),
+			followedPeople: [
+				{
+					username: 'octocat',
+					githubAccountId: '42',
+					notePath: 'People/octocat.md',
+					trackingStart: {
+						mode: 'from-date',
+						at: `${today}T00:00:00.000Z`,
+					},
+					syncState: createEmptyPersonSyncState(),
+				},
+			],
+		};
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => ({
+				kind: 'saved',
+				settings: value as DevRadarSettingsV4,
+			}),
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		const result = await settings.applyAutomaticSyncUpdate({
+			status: {
+				observedAt: `${yesterday}T23:59:59.000Z`,
+				triggerSequence: 1,
+				trigger: 'periodic',
+				result: 'busy',
+				updatedCount: 0,
+				unchangedCount: 0,
+				failedCount: 0,
+				skippedCount: 0,
+				conditions: [],
+			},
+			resolvedConditions: [],
+		});
+
+		expect(result.kind).toBe('saved');
+	});
+
+	it('applies manual condition resolution without replacing automatic status', async () => {
+		const latestStatus = {
+			observedAt: NOW,
+			triggerSequence: 7,
+			trigger: 'periodic' as const,
+			result: 'failed' as const,
+			updatedCount: 0,
+			unchangedCount: 0,
+			failedCount: 1,
+			skippedCount: 0,
+			conditions: ['person-failure' as const],
+		};
+		const initial: DevRadarSettingsV4 = {
+			...createEmptySettingsV4(),
+			automaticSync: {
+				...createDefaultAutomaticSyncSettings(),
+				lastAutomaticSync: latestStatus,
+				reportedUnresolvedConditions: ['person-failure'],
+			},
+		};
+		const saved: DevRadarSettingsV4[] = [];
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (value) => {
+				const candidate = value as DevRadarSettingsV4;
+				saved.push(candidate);
+				return { kind: 'saved', settings: candidate };
+			},
+		};
+		const settings = application(persistence);
+		await settings.load();
+
+		await settings.applyResolvedConditionsWithinMutation([
+			'person-failure',
+		]);
+
+		expect(saved[0]?.automaticSync.lastAutomaticSync).toEqual(latestStatus);
+		expect(saved[0]?.automaticSync.reportedUnresolvedConditions).toEqual(
+			[],
+		);
+	});
 });

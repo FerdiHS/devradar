@@ -43,7 +43,11 @@ import type { SyncOneResult } from '../src/application/sync-one';
 import type { SyncAllResult } from '../src/application/sync-all';
 import type { NotePersistence } from '../src/application/note-persistence';
 import type { GitHubAdapter } from '../src/adapters/github';
-import { getObsidianHostCoordination } from '../src/adapters/obsidian-host-coordination';
+import {
+	getObsidianHostCoordination,
+	hasPendingProviderPolicy,
+	retainPendingProviderPolicy,
+} from '../src/adapters/obsidian-host-coordination';
 import {
 	ACTIVITY_FAMILIES,
 	createIssueCommentActivity,
@@ -212,6 +216,127 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		release();
 		await Promise.all([active, loading]);
 		expect(loaded).toBe(true);
+	});
+
+	it('persists retained provider policy before a reloaded plugin becomes ready', async () => {
+		const first = fakePlugin(async () => FOLLOWED);
+		await first.onload();
+		const hostState = getObsidianHostCoordination(first.app);
+		const now = Date.now();
+		const rateLimitNotBefore = new Date(now + 60_000).toISOString();
+		const pollNotBefore = new Date(now + 30_000).toISOString();
+		retainPendingProviderPolicy(
+			hostState,
+			'583231',
+			{ rateLimitNotBefore, pollNotBefore },
+			now,
+		);
+		const saved: unknown[] = [];
+		const second = fakePlugin(
+			async () => FOLLOWED,
+			async (candidate) => {
+				saved.push(candidate);
+			},
+		);
+		second.app = first.app;
+
+		await second.onload();
+
+		expect(saved).toHaveLength(1);
+		expect(second.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				githubRequestPolicy: { rateLimitNotBefore },
+				followedPeople: [{ syncState: { github: { pollNotBefore } } }],
+			},
+		});
+		expect(hasPendingProviderPolicy(hostState)).toBe(false);
+	});
+
+	it('keeps the pending provider gate and settings in recovery when reconciliation fails', async () => {
+		const first = fakePlugin(async () => FOLLOWED);
+		await first.onload();
+		const hostState = getObsidianHostCoordination(first.app);
+		const rateLimitNotBefore = new Date(Date.now() + 60_000).toISOString();
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore,
+		});
+		const second = fakePlugin(
+			async () => FOLLOWED,
+			async () => {
+				throw new Error('write failed');
+			},
+		);
+		second.app = first.app;
+
+		await second.onload();
+
+		expect(second.getSettingsState()).toMatchObject({ kind: 'recovery' });
+		expect(hasPendingProviderPolicy(hostState)).toBe(true);
+	});
+
+	it('clears a pending provider boundary already present in persisted settings', async () => {
+		const first = fakePlugin(async () => FOLLOWED);
+		await first.onload();
+		const hostState = getObsidianHostCoordination(first.app);
+		const rateLimitNotBefore = new Date(Date.now() + 60_000).toISOString();
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore,
+		});
+		const saved: unknown[] = [];
+		const second = fakePlugin(
+			async () => ({
+				...FOLLOWED,
+				githubRequestPolicy: { rateLimitNotBefore },
+			}),
+			async (candidate) => {
+				saved.push(candidate);
+			},
+		);
+		second.app = first.app;
+
+		await second.onload();
+
+		expect(saved).toHaveLength(0);
+		expect(hasPendingProviderPolicy(hostState)).toBe(false);
+	});
+
+	it('reconciles pending provider policy after a recovery retry succeeds', async () => {
+		let writes = 0;
+		const settingsWithRecovery = {
+			...FOLLOWED,
+			automaticSync: {
+				...FOLLOWED.automaticSync,
+				reportedUnresolvedConditions: ['settings-recovery'],
+			},
+		};
+		const plugin = fakePlugin(
+			async () => settingsWithRecovery,
+			async () => {
+				writes += 1;
+				if (writes === 1) throw new Error('temporary write failure');
+			},
+		);
+		const hostState = getObsidianHostCoordination(plugin.app);
+		const rateLimitNotBefore = new Date(Date.now() + 60_000).toISOString();
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore,
+		});
+
+		await plugin.onload();
+		expect(plugin.getSettingsState()).toMatchObject({ kind: 'recovery' });
+		expect(hasPendingProviderPolicy(hostState)).toBe(true);
+
+		await plugin.retrySettingsLoad();
+
+		expect(plugin.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				githubRequestPolicy: { rateLimitNotBefore },
+				automaticSync: { reportedUnresolvedConditions: [] },
+			},
+		});
+		expect(hasPendingProviderPolicy(hostState)).toBe(false);
 	});
 
 	it('keeps persistence fail-closed on Mobile without reading data', async () => {

@@ -3,8 +3,14 @@ import {
 	getObsidianHostCoordination,
 	hasPendingGlobalProviderPolicy,
 	hasPendingProviderPolicy,
+	clearPersistedProviderPolicy,
+	mergePendingProviderPolicy,
 	retainPendingProviderPolicy,
 } from '../src/adapters/obsidian-host-coordination';
+import {
+	createEmptySettingsV4,
+	createEmptyPersonSyncState,
+} from '../src/domain/settings';
 
 describe('Obsidian host coordination', () => {
 	it('survives module reevaluation on the same host object', async () => {
@@ -115,5 +121,73 @@ describe('Obsidian host coordination', () => {
 			now,
 		);
 		expect(hasPendingGlobalProviderPolicy(host, now)).toBe(true);
+	});
+
+	it('merges and clears a retained provider policy only after a successful candidate is saved', () => {
+		const host = getObsidianHostCoordination({});
+		const now = Date.parse('2026-12-29T06:00:00.000Z');
+		const initial = {
+			...createEmptySettingsV4(),
+			followedPeople: [
+				{
+					username: 'octocat',
+					githubAccountId: '42',
+					notePath: 'People/octocat.md',
+					trackingStart: { mode: 'available-recent' as const },
+					syncState: createEmptyPersonSyncState(),
+				},
+			],
+		};
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{
+				rateLimitNotBefore: '2026-12-29T06:30:00.000Z',
+				pollNotBefore: '2026-12-29T06:10:00.000Z',
+			},
+			now,
+		);
+
+		const candidate = mergePendingProviderPolicy(host, initial, now);
+		expect(candidate?.githubRequestPolicy).toEqual({
+			rateLimitNotBefore: '2026-12-29T06:30:00.000Z',
+		});
+		expect(
+			candidate?.followedPeople[0]?.syncState.github.pollNotBefore,
+		).toBe('2026-12-29T06:10:00.000Z');
+		expect(hasPendingProviderPolicy(host, now)).toBe(true);
+
+		clearPersistedProviderPolicy(host, candidate!, now);
+		expect(host.pendingProviderPolicy).toBeUndefined();
+	});
+
+	it('keeps unpersisted boundaries when the candidate does not contain their account', () => {
+		const host = getObsidianHostCoordination({});
+		const now = Date.parse('2026-12-29T06:00:00.000Z');
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{ pollNotBefore: '2026-12-29T06:10:00.000Z' },
+			now,
+		);
+		const settings = createEmptySettingsV4();
+
+		expect(mergePendingProviderPolicy(host, settings, now)).toBeUndefined();
+		clearPersistedProviderPolicy(host, settings, now);
+		expect(hasPendingProviderPolicy(host, now)).toBe(true);
+	});
+
+	it('gates only the person with a pending polling boundary', () => {
+		const host = getObsidianHostCoordination({});
+		const now = Date.parse('2026-12-29T06:00:00.000Z');
+		retainPendingProviderPolicy(
+			host,
+			'42',
+			{ pollNotBefore: '2026-12-29T06:10:00.000Z' },
+			now,
+		);
+
+		expect(hasPendingProviderPolicy(host, now, '42')).toBe(true);
+		expect(hasPendingProviderPolicy(host, now, '99')).toBe(false);
 	});
 });

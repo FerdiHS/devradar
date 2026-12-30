@@ -57,6 +57,13 @@ export type SyncPersonExecution = Readonly<{
 	result: SyncOneResult;
 	safeToContinue: boolean;
 	providerWideStop: false | 'incompatibility' | 'rate-limit';
+	providerPolicyBlocked?: boolean;
+	providerObservation?: Readonly<{
+		requestAttempted: boolean;
+		policyValid: boolean;
+		observedAt: CanonicalPluginTimestamp;
+		policy: GitHubPolicyObservation;
+	}>;
 	interrupted?: Readonly<{
 		githubAccountId: string;
 		requestAttempted: boolean;
@@ -67,6 +74,13 @@ export type SyncPersonExecution = Readonly<{
 type ExecutionEvidence = {
 	persisted: boolean;
 	providerWideStop: false | 'incompatibility' | 'rate-limit';
+	providerPolicyBlocked?: boolean;
+	providerObservation?: Readonly<{
+		requestAttempted: boolean;
+		policyValid: boolean;
+		observedAt: CanonicalPluginTimestamp;
+		policy: GitHubPolicyObservation;
+	}>;
 	interrupted?: Readonly<{
 		githubAccountId: string;
 		requestAttempted: boolean;
@@ -119,7 +133,8 @@ export type SyncPersonDependencies = {
 	readonly now: () => string;
 	readonly isSupportedPlatform: () => boolean;
 	readonly lifecycle?: SyncLifecycle;
-	readonly hasPendingProviderPolicy?: () => boolean;
+	readonly hasPendingProviderPolicy?: (githubAccountId: string) => boolean;
+	readonly hasPendingGlobalProviderPolicy?: () => boolean;
 	readonly retainProviderPolicy?: (
 		githubAccountId: string,
 		policy: GitHubPolicyObservation,
@@ -163,6 +178,12 @@ export class SyncPersonExecutor {
 				result,
 				safeToContinue: result.kind === 'skipped' || evidence.persisted,
 				providerWideStop: evidence.providerWideStop,
+				...(evidence.providerPolicyBlocked
+					? { providerPolicyBlocked: true }
+					: {}),
+				...(evidence.providerObservation === undefined
+					? {}
+					: { providerObservation: evidence.providerObservation }),
 				...(evidence.interrupted === undefined
 					? {}
 					: { interrupted: evidence.interrupted }),
@@ -172,6 +193,12 @@ export class SyncPersonExecutor {
 				result: failed('internal'),
 				safeToContinue: evidence.persisted,
 				providerWideStop: evidence.providerWideStop,
+				...(evidence.providerPolicyBlocked
+					? { providerPolicyBlocked: true }
+					: {}),
+				...(evidence.providerObservation === undefined
+					? {}
+					: { providerObservation: evidence.providerObservation }),
 			};
 		}
 	}
@@ -199,10 +226,41 @@ export class SyncPersonExecutor {
 
 		const person = resolvePerson(settings.value, selection);
 		if (!person) return failed('invalid-selection');
-		if (isBlockedByPolicy(settings.value, person, attemptAt))
+		if (isBlockedByPolicy(settings.value, person, attemptAt)) {
+			const globalBoundary =
+				settings.value.githubRequestPolicy?.rateLimitNotBefore;
+			const pollBoundary = person.syncState.github.pollNotBefore;
+			evidence.providerPolicyBlocked =
+				globalBoundary !== undefined &&
+				compareCanonicalTimestamps(globalBoundary, attemptAt) > 0;
+			evidence.providerObservation = {
+				requestAttempted: false,
+				policyValid: true,
+				observedAt: attemptAt,
+				policy: {
+					...(globalBoundary === undefined
+						? {}
+						: { rateLimitNotBefore: globalBoundary }),
+					...(pollBoundary === undefined
+						? {}
+						: { pollNotBefore: pollBoundary }),
+				},
+			};
 			return { kind: 'skipped', reason: 'provider-policy' };
-		if (this.dependencies.hasPendingProviderPolicy?.())
+		}
+		if (
+			this.dependencies.hasPendingProviderPolicy?.(person.githubAccountId)
+		) {
+			evidence.providerPolicyBlocked =
+				this.dependencies.hasPendingGlobalProviderPolicy?.() ?? true;
+			evidence.providerObservation = {
+				requestAttempted: false,
+				policyValid: true,
+				observedAt: attemptAt,
+				policy: {},
+			};
 			return { kind: 'skipped', reason: 'provider-policy' };
+		}
 
 		let provider: SyncOneProviderResult;
 		try {
@@ -234,6 +292,12 @@ export class SyncPersonExecutor {
 		}
 
 		const policy = validatePolicy(provider.policy);
+		evidence.providerObservation = {
+			requestAttempted: provider.requestAttempted,
+			policyValid: policy.ok,
+			observedAt: this.currentInstant() ?? attemptAt,
+			policy: policy.ok ? policy.value : {},
+		};
 		if (provider.kind === 'interrupted')
 			return this.markInterrupted(
 				evidence,

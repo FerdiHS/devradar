@@ -18,6 +18,7 @@ import { renderNewPersonNote } from '../src/domain/person-note';
 import {
 	createEmptyPersonSyncState,
 	createDefaultAutomaticSyncSettings,
+	type CanonicalPluginTimestamp,
 	type DevRadarSettingsV4,
 	type FollowedPersonV1,
 } from '../src/domain/settings';
@@ -70,6 +71,47 @@ describe('Sync All application', () => {
 		expect(execute).not.toHaveBeenCalled();
 		release();
 		await owner;
+	});
+
+	it('resolves manual Sync All conditions without writing automatic status', async () => {
+		const followed = [person('octocat', '20')];
+		const applyResolvedConditionsWithinMutation = vi.fn(async () => ({
+			kind: 'saved' as const,
+			settings: settings(followed),
+		}));
+		const application = new SyncAllApplication({
+			settings: {
+				getSettingsState: () => ready(settings(followed)),
+				applyResolvedConditionsWithinMutation,
+			},
+			executor: {
+				execute: async () => ({
+					result: { kind: 'updated' },
+					safeToContinue: true,
+					providerWideStop: false,
+					providerObservation: {
+						requestAttempted: true,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
+				}),
+			},
+			mutationGuard: createApplicationMutationGuard(),
+			now: () => '2026-09-23T12:00:00.000Z',
+			isSupportedPlatform: () => true,
+		});
+
+		const result = await application.syncAll();
+
+		expect(result.kind).toBe('completed');
+		expect(applyResolvedConditionsWithinMutation).toHaveBeenCalledWith([
+			'settings-recovery',
+			'person-failure',
+			'provider-rate-limit',
+			'provider-incompatibility',
+		]);
 	});
 
 	it('stops after lifecycle interruption without counting the interrupted person', async () => {
@@ -386,10 +428,27 @@ describe('Sync All application', () => {
 		expect(await application.syncAll()).toEqual({
 			kind: 'completed',
 			outcomes: [
-				{ username: 'zebra', result: { kind: 'updated' } },
+				{
+					username: 'zebra',
+					result: { kind: 'updated' },
+					providerObservation: {
+						requestAttempted: true,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
+				},
 				{
 					username: 'octocat',
 					result: { kind: 'failed', reason: 'provider' },
+					providerObservation: {
+						requestAttempted: true,
+						policyValid: true,
+						observedAt:
+							'2026-09-23T12:00:00.000Z' as CanonicalPluginTimestamp,
+						policy: {},
+					},
 				},
 			],
 		});
@@ -458,6 +517,7 @@ describe('Sync All application', () => {
 				{
 					username: 'zebra',
 					result: { kind: 'failed', reason: 'provider' },
+					providerWideStop: 'rate-limit',
 				},
 			],
 			stop: { kind: 'provider-policy', skipped: 2 },
@@ -580,6 +640,7 @@ describe('Sync All application', () => {
 				{
 					username: 'zebra',
 					result: { kind: 'failed', reason: 'provider' },
+					providerWideStop: 'incompatibility',
 				},
 			],
 			stop: { kind: 'provider-incompatibility', skipped: 2 },
