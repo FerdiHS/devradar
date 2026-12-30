@@ -421,10 +421,17 @@ export function mapSyncAllResultToStatus(
 	) {
 		stop = {
 			kind: 'provider-rate-limit',
-			skippedCount: stop?.kind === 'provider-policy' ? stop.skippedCount : 0,
+			skippedCount:
+				stop?.kind === 'provider-policy' ? stop.skippedCount : 0,
 		};
 	}
-	if (stop && 'kind' in stop && stop.kind.startsWith('provider')) {
+	if (
+		stop &&
+		'kind' in stop &&
+		stop.kind.startsWith('provider') &&
+		(stop.kind !== 'provider-incompatibility' ||
+			conditions.includes('provider-rate-limit'))
+	) {
 		const nextPermittedAt = latestFutureBoundary(policies, now);
 		if (nextPermittedAt !== undefined) stop = { ...stop, nextPermittedAt };
 	}

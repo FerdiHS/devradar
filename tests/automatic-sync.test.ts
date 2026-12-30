@@ -212,6 +212,45 @@ describe('automatic sync coordination', () => {
 		});
 	});
 
+	it('does not attach a polling boundary to an incompatibility-only stop', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'failed', reason: 'provider' },
+						providerWideStop: 'incompatibility',
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { pollNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+		);
+		await view.settings.load();
+
+		const result = await view.coordinator.trigger('startup');
+
+		expect(result).toMatchObject({
+			kind: 'attempted',
+			status: {
+				result: 'failed',
+				conditions: ['provider-incompatibility'],
+				stop: { kind: 'provider-incompatibility', skippedCount: 0 },
+			},
+		});
+		expect(
+			view.saved.at(-1)?.automaticSync.lastAutomaticSync,
+		).toMatchObject({
+			stop: { kind: 'provider-incompatibility', skippedCount: 0 },
+		});
+	});
+
 	it('records global policy-only skips with a boundary and no warning condition', () => {
 		const status = mapSyncAllResultToStatus(
 			{
