@@ -151,6 +151,31 @@ export class SettingsApplication implements SettingsAuthority {
 		if (!this.persistence) return { kind: 'internal-failure' };
 		try {
 			const result = await this.persistence.save(candidate);
+			if (result.kind === 'saved') {
+				const current = this.settingsState;
+				const currentStatus =
+					current.kind === 'ready'
+						? current.settings.automaticSync.lastAutomaticSync
+						: undefined;
+				const savedStatus =
+					result.settings.automaticSync.lastAutomaticSync;
+				const settings =
+					currentStatus !== undefined &&
+					(currentStatus.triggerSequence ?? -1) >
+						(savedStatus?.triggerSequence ?? -1)
+						? {
+								...result.settings,
+								automaticSync: {
+									...result.settings.automaticSync,
+									lastAutomaticSync: currentStatus,
+								},
+							}
+						: result.settings;
+				this.settingsState = { kind: 'ready', settings };
+				return settings === result.settings
+					? result
+					: { kind: 'saved', settings };
+			}
 			this.settingsState = toRuntimeStateFromSave(result);
 			return result;
 		} catch {

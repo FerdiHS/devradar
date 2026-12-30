@@ -276,6 +276,94 @@ describe('automatic sync coordination', () => {
 		expect(view.syncAll.syncAllWithinMutation).toHaveBeenCalledTimes(1);
 	});
 
+	it('keeps a newer busy status when an older automatic save completes', async () => {
+		const initial = readySettings({
+			syncOnStartup: true,
+			periodicSyncEnabled: true,
+		});
+		let releaseOlderSave!: () => void;
+		const olderSave = new Promise<void>((resolve) => {
+			releaseOlderSave = resolve;
+		});
+		let releaseBusySave!: () => void;
+		const busySave = new Promise<void>((resolve) => {
+			releaseBusySave = resolve;
+		});
+		let olderSaveStarted!: () => void;
+		const olderStarted = new Promise<void>((resolve) => {
+			olderSaveStarted = resolve;
+		});
+		let busySaveStarted!: () => void;
+		const busyStarted = new Promise<void>((resolve) => {
+			busySaveStarted = resolve;
+		});
+		let saveCount = 0;
+		const persisted: DevRadarSettingsV4[] = [];
+		const persistence: SettingsPersistence = {
+			load: async () => ({
+				kind: 'loaded',
+				settings: initial,
+				needsMigration: false,
+			}),
+			save: async (candidate) => {
+				const settings = candidate as DevRadarSettingsV4;
+				persisted.push(settings);
+				saveCount += 1;
+				if (saveCount === 1) {
+					olderSaveStarted();
+					await olderSave;
+				} else {
+					busySaveStarted();
+					await busySave;
+				}
+				return { kind: 'saved', settings };
+			},
+		};
+		const mutationGuard = createApplicationMutationGuard();
+		const settings = new SettingsApplication(
+			persistence,
+			() => true,
+			mutationGuard,
+		);
+		await settings.load();
+		const coordinator = new AutomaticSyncCoordinator({
+			settings,
+			syncAll: { syncAllWithinMutation: async () => ({ kind: 'empty' }) },
+			mutationGuard,
+			lifecycle: { isCurrent: () => true },
+			now: () => NOW,
+			isSupportedPlatform: () => true,
+		});
+
+		const startup = coordinator.trigger('startup');
+		await olderStarted;
+		const periodic = await coordinator.trigger('periodic');
+		expect(periodic).toMatchObject({
+			kind: 'busy',
+			status: { triggerSequence: 2 },
+		});
+
+		releaseOlderSave();
+		await busyStarted;
+		expect(settings.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				automaticSync: {
+					lastAutomaticSync: { triggerSequence: 2, result: 'busy' },
+				},
+			},
+		});
+
+		releaseBusySave();
+		await startup;
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(
+			persisted.map(
+				(item) => item.automaticSync.lastAutomaticSync?.triggerSequence,
+			),
+		).toEqual([1, 2]);
+	});
+
 	it('returns empty as a persisted non-attempt and resolves aggregate person failure', async () => {
 		const view = applicationFor(
 			{ kind: 'empty' },
