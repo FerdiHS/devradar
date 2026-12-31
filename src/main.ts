@@ -348,7 +348,18 @@ export default class DevRadarPlugin extends Plugin {
 		const startupSyncLifecycle = new StartupSyncLifecycle(
 			{
 				isCurrent: () => this.lifecycle?.isCurrent() ?? false,
-				trigger: () => this.triggerAutomaticSync('startup'),
+				trigger: async () => {
+					const result = await this.triggerAutomaticSync('startup');
+					if (
+						result.kind === 'attempted' &&
+						result.newConditions.length > 0
+					)
+						await this.releaseAutomaticNoticeClaim(
+							result.noticeGenerations,
+							result.noticeClaimId,
+							result.newConditions,
+						);
+				},
 			},
 			state.settings.automaticSync.syncOnStartup,
 		);

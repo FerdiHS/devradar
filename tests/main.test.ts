@@ -444,6 +444,52 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		expect(trigger).toHaveBeenCalledWith('startup');
 	});
 
+	it('releases startup notice claims when no notice consumer handles the result', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const generations = {
+			'person-failure': 1,
+			'provider-rate-limit': 2,
+			'provider-incompatibility': 3,
+			'settings-recovery': 4,
+		};
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({
+				kind: 'attempted',
+				status: {
+					observedAt: '2025-01-01T00:00:00.000Z',
+					triggerSequence: 1,
+					trigger: 'startup',
+					result: 'failed',
+					updatedCount: 0,
+					unchangedCount: 0,
+					failedCount: 1,
+					skippedCount: 0,
+					conditions: ['provider-rate-limit'],
+				},
+				noticePreference: 'failures-and-warnings',
+				newConditions: ['provider-rate-limit'],
+				noticeGenerations: generations,
+				noticeClaimId: 7,
+			});
+		const release = vi
+			.spyOn(plugin, 'releaseAutomaticNoticeClaim')
+			.mockResolvedValue(undefined);
+
+		await plugin.onload();
+		plugin.fireWorkspaceReady();
+		await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+
+		expect(trigger).toHaveBeenCalledWith('startup');
+		expect(release).toHaveBeenCalledWith(generations, 7, [
+			'provider-rate-limit',
+		]);
+	});
+
 	it('cancels a pending startup callback when the saved preference is disabled', async () => {
 		const startupEnabled = {
 			...EMPTY,
