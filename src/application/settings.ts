@@ -10,6 +10,13 @@ import {
 import type { ActivityFamily } from '../domain/activity';
 import type { ApplicationMutationGuard } from './mutation-guard';
 
+const AUTOMATIC_SYNC_CONDITIONS: readonly AutomaticSyncCondition[] = [
+	'person-failure',
+	'provider-rate-limit',
+	'provider-incompatibility',
+	'settings-recovery',
+];
+
 export type SettingsRecoveryClassification =
 	'ordinary-malformed' | 'future-schema' | 'unclassifiable';
 
@@ -64,6 +71,7 @@ export type SettingsApplicationHost = {
 };
 
 export type SettingsAuthority = SettingsApplicationHost & {
+	getAutomaticNoticeGenerations(): AutomaticNoticeGenerations;
 	saveCandidate(candidate: DevRadarSettingsV4): Promise<SettingsSaveResult>;
 	saveCandidateWithinMutation(
 		candidate: DevRadarSettingsV4,
@@ -84,6 +92,23 @@ export type SettingsAuthority = SettingsApplicationHost & {
 	applyResolvedConditionsWithinMutation(
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult>;
+	claimAutomaticNoticeConditionsWithinMutation(
+		generations: AutomaticNoticeGenerations,
+		conditions: readonly AutomaticSyncCondition[],
+	): Readonly<{
+		claimId?: number;
+		conditions: readonly AutomaticSyncCondition[];
+	}>;
+	recordAutomaticNoticeShown(
+		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<SettingsSaveResult>;
+	releaseAutomaticNoticeClaim(
+		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<void>;
 	updateAutomaticStatusInMemory(status: AutomaticSyncResultStatus): void;
 };
 
@@ -103,6 +128,10 @@ export type AutomaticSyncUpdate = Readonly<{
 	persistSameSequence?: boolean;
 }>;
 
+export type AutomaticNoticeGenerations = Readonly<
+	Record<AutomaticSyncCondition, number>
+>;
+
 export function isResettableSettingsDiagnostic(
 	diagnostic: SettingsRecoveryDiagnostic,
 ): boolean {
@@ -118,11 +147,24 @@ export class SettingsApplication implements SettingsAuthority {
 		diagnostic: { kind: 'unsupported-platform' },
 	};
 	private recoveryAction?: Promise<void>;
+	private pendingAutomaticNoticeClaims = new Map<
+		AutomaticSyncCondition,
+		number
+	>();
+	private nextAutomaticNoticeClaimId = 0;
+	private automaticNoticeGenerations: Record<AutomaticSyncCondition, number> =
+		{
+			'person-failure': 0,
+			'provider-rate-limit': 0,
+			'provider-incompatibility': 0,
+			'settings-recovery': 0,
+		};
 
 	constructor(
 		private readonly persistence: SettingsPersistence | undefined,
 		private readonly confirmReset: (message: string) => boolean,
 		private readonly mutationGuard: ApplicationMutationGuard,
+		private readonly lifecycle?: Readonly<{ isCurrent: () => boolean }>,
 	) {}
 
 	async load(): Promise<void> {
@@ -135,6 +177,39 @@ export class SettingsApplication implements SettingsAuthority {
 
 	getSettingsState(): SettingsRuntimeState {
 		return this.settingsState;
+	}
+
+	getAutomaticNoticeGenerations(): AutomaticNoticeGenerations {
+		return { ...this.automaticNoticeGenerations };
+	}
+
+	claimAutomaticNoticeConditionsWithinMutation(
+		generations: AutomaticNoticeGenerations,
+		conditions: readonly AutomaticSyncCondition[],
+	): Readonly<{
+		claimId?: number;
+		conditions: readonly AutomaticSyncCondition[];
+	}> {
+		if (this.settingsState.kind !== 'ready') return { conditions: [] };
+		const reported = new Set(
+			this.settingsState.settings.automaticSync
+				.reportedUnresolvedConditions,
+		);
+		const claimed = conditions.filter((condition) => {
+			if (
+				generations[condition] !==
+					this.automaticNoticeGenerations[condition] ||
+				reported.has(condition) ||
+				this.pendingAutomaticNoticeClaims.has(condition)
+			)
+				return false;
+			return true;
+		});
+		if (claimed.length === 0) return { conditions: [] };
+		const claimId = ++this.nextAutomaticNoticeClaimId;
+		for (const condition of claimed)
+			this.pendingAutomaticNoticeClaims.set(condition, claimId);
+		return { claimId, conditions: claimed };
 	}
 
 	async saveCandidate(
@@ -171,6 +246,21 @@ export class SettingsApplication implements SettingsAuthority {
 								},
 							}
 						: result.settings;
+				if (current.kind === 'ready') {
+					const previous = current.settings.automaticSync;
+					const next = settings.automaticSync;
+					if (previous.noticePreference !== next.noticePreference)
+						this.advanceAutomaticNoticeGenerations(
+							AUTOMATIC_SYNC_CONDITIONS,
+						);
+					else
+						this.advanceAutomaticNoticeGenerations(
+							changedConditions(
+								previous.reportedUnresolvedConditions,
+								next.reportedUnresolvedConditions,
+							),
+						);
+				}
 				this.settingsState = { kind: 'ready', settings };
 				return settings === result.settings
 					? result
@@ -267,8 +357,10 @@ export class SettingsApplication implements SettingsAuthority {
 			!statusIsNewer &&
 			reportedUnresolvedConditions.length ===
 				automaticSync.reportedUnresolvedConditions.length
-		)
+		) {
+			this.advanceAutomaticNoticeGenerations(update.resolvedConditions);
 			return { kind: 'saved', settings: current };
+		}
 
 		const candidate: DevRadarSettingsV4 = {
 			...current,
@@ -282,7 +374,10 @@ export class SettingsApplication implements SettingsAuthority {
 			!validatePersistedSettingsV4(candidate, new Date().toISOString()).ok
 		)
 			return { kind: 'internal-failure' };
-		return this.saveCandidateWithinMutation(candidate);
+		const saved = await this.saveCandidateWithinMutation(candidate);
+		if (saved.kind === 'saved')
+			this.advanceAutomaticNoticeGenerations(update.resolvedConditions);
+		return saved;
 	}
 
 	async applyResolvedConditionsWithinMutation(
@@ -299,14 +394,83 @@ export class SettingsApplication implements SettingsAuthority {
 		if (
 			reportedUnresolvedConditions.length ===
 			current.automaticSync.reportedUnresolvedConditions.length
-		)
+		) {
+			this.advanceAutomaticNoticeGenerations(conditions);
 			return { kind: 'saved', settings: current };
-		return this.saveCandidateWithinMutation({
+		}
+		const saved = await this.saveCandidateWithinMutation({
 			...current,
 			automaticSync: {
 				...current.automaticSync,
 				reportedUnresolvedConditions,
 			},
+		});
+		if (saved.kind === 'saved')
+			this.advanceAutomaticNoticeGenerations(conditions);
+		return saved;
+	}
+
+	async recordAutomaticNoticeShown(
+		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<SettingsSaveResult> {
+		return this.mutationGuard.run(async () => {
+			if (this.lifecycle && !this.lifecycle.isCurrent())
+				return { kind: 'internal-failure' };
+			if (this.settingsState.kind !== 'ready')
+				return { kind: 'internal-failure' };
+			const current = this.settingsState.settings;
+			const currentConditions = conditions.filter(
+				(condition) =>
+					claimId !== undefined &&
+					this.pendingAutomaticNoticeClaims.get(condition) ===
+						claimId &&
+					generations[condition] ===
+						this.automaticNoticeGenerations[condition],
+			);
+			if (currentConditions.length === 0)
+				return { kind: 'saved', settings: current };
+			const reportedUnresolvedConditions = [
+				...new Set([
+					...current.automaticSync.reportedUnresolvedConditions,
+					...currentConditions,
+				]),
+			];
+			if (
+				reportedUnresolvedConditions.length ===
+				current.automaticSync.reportedUnresolvedConditions.length
+			)
+				return { kind: 'saved', settings: current };
+			return this.saveCandidateWithinMutation({
+				...current,
+				automaticSync: {
+					...current.automaticSync,
+					reportedUnresolvedConditions,
+				},
+			});
+		});
+	}
+
+	async releaseAutomaticNoticeClaim(
+		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<void> {
+		await this.mutationGuard.run(async () => {
+			if (
+				claimId === undefined ||
+				(this.lifecycle && !this.lifecycle.isCurrent())
+			)
+				return;
+			for (const condition of conditions)
+				if (
+					this.pendingAutomaticNoticeClaims.get(condition) ===
+						claimId &&
+					generations[condition] ===
+						this.automaticNoticeGenerations[condition]
+				)
+					this.pendingAutomaticNoticeClaims.delete(condition);
 		});
 	}
 
@@ -373,6 +537,7 @@ export class SettingsApplication implements SettingsAuthority {
 	private async loadWithinMutation(
 		persistence: SettingsPersistence,
 	): Promise<void> {
+		this.advanceAutomaticNoticeGenerations(AUTOMATIC_SYNC_CONDITIONS);
 		try {
 			const result = await persistence.load();
 			if (result.kind !== 'loaded') {
@@ -392,6 +557,15 @@ export class SettingsApplication implements SettingsAuthority {
 			};
 		}
 	}
+
+	private advanceAutomaticNoticeGenerations(
+		conditions: readonly AutomaticSyncCondition[],
+	): void {
+		for (const condition of new Set(conditions)) {
+			this.automaticNoticeGenerations[condition] += 1;
+			this.pendingAutomaticNoticeClaims.delete(condition);
+		}
+	}
 }
 
 const RESET_WARNING =
@@ -403,6 +577,15 @@ const RESET_WARNING =
 	'leave all existing notes untouched; make no GitHub requests; and not delete, rename, ' +
 	'move, or overwrite any notes; existing DevRadar activity remains in those notes. ' +
 	'Cancel leaves the persisted settings unchanged.';
+
+function changedConditions(
+	left: readonly AutomaticSyncCondition[],
+	right: readonly AutomaticSyncCondition[],
+): AutomaticSyncCondition[] {
+	return [...new Set([...left, ...right])].filter(
+		(condition) => left.includes(condition) !== right.includes(condition),
+	);
+}
 
 function toRuntimeState(result: SettingsLoadResult): SettingsRuntimeState {
 	return result.kind === 'loaded'

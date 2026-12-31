@@ -7,7 +7,11 @@ import {
 } from '../domain/settings';
 import { compareCanonicalTimestamps } from '../domain/activity';
 import type { ApplicationMutationGuard } from './mutation-guard';
-import type { SettingsAuthority, SettingsRuntimeState } from './settings';
+import type {
+	AutomaticNoticeGenerations,
+	SettingsAuthority,
+	SettingsRuntimeState,
+} from './settings';
 import type {
 	SyncAllApplication,
 	SyncAllResult,
@@ -24,6 +28,8 @@ export type AutomaticTriggerResult =
 			status: AutomaticSyncResultStatus;
 			noticePreference: AutomaticSyncSettingsV1['noticePreference'];
 			newConditions: readonly AutomaticSyncCondition[];
+			noticeGenerations: AutomaticNoticeGenerations;
+			noticeClaimId?: number;
 	  }>
 	| Readonly<{ kind: 'busy'; status: AutomaticSyncResultStatus }>
 	| Readonly<{
@@ -46,6 +52,8 @@ export type AutomaticSyncDependencies = {
 		SettingsAuthority,
 		| 'getSettingsState'
 		| 'applyAutomaticSyncUpdateWithinMutation'
+		| 'claimAutomaticNoticeConditionsWithinMutation'
+		| 'getAutomaticNoticeGenerations'
 		| 'updateAutomaticStatusInMemory'
 	>;
 	readonly syncAll: Pick<SyncAllApplication, 'syncAllWithinMutation'>;
@@ -112,10 +120,6 @@ export class AutomaticSyncCoordinator {
 
 						const startedAt = this.currentInstant();
 						if (!startedAt) return { kind: 'internal' as const };
-						const reported = new Set(
-							current.settings.automaticSync
-								.reportedUnresolvedConditions,
-						);
 						const result =
 							await this.dependencies.syncAll.syncAllWithinMutation();
 						if (result.kind === 'interrupted')
@@ -146,6 +150,8 @@ export class AutomaticSyncCoordinator {
 							);
 						if (saved.kind !== 'saved')
 							return { kind: 'persistence' as const };
+						if (!this.dependencies.lifecycle.isCurrent())
+							return { kind: 'interrupted' as const };
 						if (result.kind === 'empty')
 							return {
 								kind: 'skipped' as const,
@@ -167,14 +173,26 @@ export class AutomaticSyncCoordinator {
 								reason: 'provider-policy' as const,
 								status,
 							};
+						const noticePreference =
+							current.settings.automaticSync.noticePreference;
+						const noticeGenerations =
+							this.dependencies.settings.getAutomaticNoticeGenerations();
+						const noticeClaim =
+							noticePreference === 'disabled'
+								? { conditions: [] as const }
+								: this.dependencies.settings.claimAutomaticNoticeConditionsWithinMutation(
+										noticeGenerations,
+										status.conditions,
+									);
 						return {
 							kind: 'attempted' as const,
 							status,
-							noticePreference:
-								current.settings.automaticSync.noticePreference,
-							newConditions: status.conditions.filter(
-								(condition) => !reported.has(condition),
-							),
+							noticePreference,
+							newConditions: noticeClaim.conditions,
+							noticeGenerations,
+							...(noticeClaim.claimId === undefined
+								? {}
+								: { noticeClaimId: noticeClaim.claimId }),
 						};
 					},
 				);
@@ -415,7 +433,23 @@ export function mapSyncAllResultToStatus(
 				: 0;
 		stop = { kind, skippedCount };
 	}
-	if (stop && 'kind' in stop && stop.kind.startsWith('provider')) {
+	if (
+		hasRateLimit &&
+		(stop === undefined || stop.kind === 'provider-policy')
+	) {
+		stop = {
+			kind: 'provider-rate-limit',
+			skippedCount:
+				stop?.kind === 'provider-policy' ? stop.skippedCount : 0,
+		};
+	}
+	if (
+		stop &&
+		'kind' in stop &&
+		stop.kind.startsWith('provider') &&
+		(stop.kind !== 'provider-incompatibility' ||
+			conditions.includes('provider-rate-limit'))
+	) {
 		const nextPermittedAt = latestFutureBoundary(policies, now);
 		if (nextPermittedAt !== undefined) stop = { ...stop, nextPermittedAt };
 	}

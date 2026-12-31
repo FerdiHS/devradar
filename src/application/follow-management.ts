@@ -19,7 +19,11 @@ import type {
 } from './settings';
 
 export type UnfollowFailureReason =
-	'settings-not-ready' | 'not-followed' | 'persistence' | 'internal';
+	| 'interrupted'
+	| 'settings-not-ready'
+	| 'not-followed'
+	| 'persistence'
+	| 'internal';
 
 export type UnfollowResult =
 	| { readonly kind: 'unfollowed'; readonly username: string }
@@ -27,6 +31,7 @@ export type UnfollowResult =
 	| { readonly kind: 'failed'; readonly reason: UnfollowFailureReason };
 
 export type TrackingStartChangeFailureReason =
+	| 'interrupted'
 	| 'invalid-input'
 	| 'settings-not-ready'
 	| 'not-followed'
@@ -45,6 +50,7 @@ export type TrackingStartChangeResult =
 	  };
 
 export type NotePathChangeFailureReason =
+	| 'interrupted'
 	| 'invalid-input'
 	| 'settings-not-ready'
 	| 'not-followed'
@@ -86,6 +92,7 @@ type FollowManagementDependencies = {
 	>;
 	readonly notes: Pick<NotePersistence, 'prepareAssociation'>;
 	readonly mutationGuard: ApplicationMutationGuard;
+	readonly lifecycle?: Readonly<{ isCurrent: () => boolean }>;
 	readonly confirmUnfollow: (message: string) => boolean;
 	readonly now: () => string;
 };
@@ -113,6 +120,10 @@ export class FollowManagementApplication {
 
 	constructor(private readonly dependencies: FollowManagementDependencies) {}
 
+	private isLifecycleCurrent(): boolean {
+		return this.dependencies.lifecycle?.isCurrent() ?? true;
+	}
+
 	isPending(): boolean {
 		return this.pending > 0;
 	}
@@ -136,6 +147,7 @@ export class FollowManagementApplication {
 			if (!confirmed) return { kind: 'cancelled' };
 
 			return await this.dependencies.mutationGuard.run(async () => {
+				if (!this.isLifecycleCurrent()) return failed('interrupted');
 				const current = this.dependencies.settings.getSettingsState();
 				if (current.kind !== 'ready')
 					return failed('settings-not-ready');
@@ -177,6 +189,8 @@ export class FollowManagementApplication {
 		this.pending += 1;
 		try {
 			return await this.dependencies.mutationGuard.run(async () => {
+				if (!this.isLifecycleCurrent())
+					return trackingStartFailed('interrupted');
 				const state = this.dependencies.settings.getSettingsState();
 				if (state.kind !== 'ready')
 					return trackingStartFailed('settings-not-ready');
@@ -233,6 +247,8 @@ export class FollowManagementApplication {
 		this.pending += 1;
 		try {
 			return await this.dependencies.mutationGuard.run(async () => {
+				if (!this.isLifecycleCurrent())
+					return notePathFailed('interrupted');
 				const state = this.dependencies.settings.getSettingsState();
 				if (state.kind !== 'ready')
 					return notePathFailed('settings-not-ready');
@@ -269,17 +285,23 @@ export class FollowManagementApplication {
 							notePath,
 							identity,
 							associationTransform(identity),
+							() => this.isLifecycleCurrent(),
 						);
 				} catch {
 					return notePathFailed('internal');
 				}
+				if (preparation.kind === 'interrupted')
+					return notePathFailed('interrupted');
 				if (preparation.kind === 'failed')
 					return notePathFailed('note');
+
 				const preparedDestination: PreparedNotePathDestination = {
 					username: selected.username,
 					previousPath: selected.notePath,
 					preparedPath: notePath,
 				};
+				if (!this.isLifecycleCurrent())
+					return notePathFailed('interrupted', preparedDestination);
 
 				const candidate: DevRadarSettingsV4 = {
 					...state.settings,

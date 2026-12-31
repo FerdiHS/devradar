@@ -55,6 +55,8 @@ import { createObsidianNotePersistence } from './adapters/obsidian-notes';
 import { ObsidianSettingsPersistence } from './adapters/obsidian-settings';
 import { DevRadarSettingTab } from './settings';
 import type { ActivityFamily } from './domain/activity';
+import type { AutomaticSyncCondition } from './domain/settings';
+import type { AutomaticNoticeGenerations } from './application/settings';
 
 type SyncOnePickerItem = Readonly<{
 	username: string;
@@ -134,6 +136,7 @@ export default class DevRadarPlugin extends Plugin {
 			Platform.isMobile ? undefined : this.persistence,
 			(message) => window.confirm(message),
 			mutationGuard,
+			lifecycle,
 		);
 		this.providerPolicyRecoveryApplication =
 			new ProviderPolicyRecoveryApplication(
@@ -179,6 +182,7 @@ export default class DevRadarPlugin extends Plugin {
 			settings: this.settingsApplication,
 			notes,
 			mutationGuard,
+			lifecycle,
 			confirmUnfollow: (message) => window.confirm(message),
 			now: () => new Date().toISOString(),
 		});
@@ -318,6 +322,30 @@ export default class DevRadarPlugin extends Plugin {
 		origin: AutomaticSyncOrigin,
 	): Promise<import('./application/automatic-sync').AutomaticTriggerResult> {
 		return this.automaticSyncCoordinator.trigger(origin);
+	}
+
+	async recordAutomaticNoticeShown(
+		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<import('./application/settings').SettingsSaveResult> {
+		return this.settingsApplication.recordAutomaticNoticeShown(
+			generations,
+			claimId,
+			conditions,
+		);
+	}
+
+	async releaseAutomaticNoticeClaim(
+		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<void> {
+		await this.settingsApplication.releaseAutomaticNoticeClaim(
+			generations,
+			claimId,
+			conditions,
+		);
 	}
 
 	private startSyncOne(): void {

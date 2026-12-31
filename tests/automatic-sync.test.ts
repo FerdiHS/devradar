@@ -54,7 +54,12 @@ function statusPatch(
 	};
 }
 
-function applicationFor(result: SyncAllResult, initial = readySettings()) {
+function applicationFor(
+	result: SyncAllResult,
+	initial = readySettings(),
+	lifecycle: { isCurrent: () => boolean } = { isCurrent: () => true },
+	hooks: { beforeSave?: () => Promise<void> } = {},
+) {
 	const saved: DevRadarSettingsV4[] = [];
 	const persistence: SettingsPersistence = {
 		load: async () => ({
@@ -64,6 +69,7 @@ function applicationFor(result: SyncAllResult, initial = readySettings()) {
 		}),
 		save: async (candidate) => {
 			const settings = candidate as DevRadarSettingsV4;
+			await hooks.beforeSave?.();
 			saved.push(settings);
 			return { kind: 'saved', settings };
 		},
@@ -73,9 +79,9 @@ function applicationFor(result: SyncAllResult, initial = readySettings()) {
 		persistence,
 		() => true,
 		mutationGuard,
+		lifecycle,
 	);
 	const syncAll = { syncAllWithinMutation: vi.fn(async () => result) };
-	const lifecycle = { isCurrent: () => true };
 	const coordinator = new AutomaticSyncCoordinator({
 		settings,
 		syncAll,
@@ -88,6 +94,60 @@ function applicationFor(result: SyncAllResult, initial = readySettings()) {
 }
 
 describe('automatic sync coordination', () => {
+	it('does not hand off a notice when unload occurs during status persistence', async () => {
+		let current = true;
+		let releaseSave!: () => void;
+		let statusSaveStarted!: () => void;
+		const saveGate = new Promise<void>((resolve) => {
+			releaseSave = resolve;
+		});
+		const saveStarted = new Promise<void>((resolve) => {
+			statusSaveStarted = resolve;
+		});
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+			{ isCurrent: () => current },
+			{
+				beforeSave: async () => {
+					statusSaveStarted();
+					await saveGate;
+				},
+			},
+		);
+		await view.settings.load();
+
+		const pending = view.coordinator.trigger('startup');
+		await saveStarted;
+		current = false;
+		releaseSave();
+
+		await expect(pending).resolves.toEqual({
+			kind: 'not-attempted',
+			reason: 'interrupted',
+		});
+		expect(view.settings.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				automaticSync: { reportedUnresolvedConditions: [] },
+			},
+		});
+	});
+
 	it('maps empty and top-level failures without guessing selected people', () => {
 		expect(
 			mapSyncAllResultToStatus(
@@ -173,6 +233,407 @@ describe('automatic sync coordination', () => {
 				kind: 'provider-rate-limit',
 				skippedCount: 0,
 				nextPermittedAt: RATE_LIMIT,
+			},
+		});
+	});
+
+	it('records quota exhaustion from a successful final person as a provider stop', () => {
+		const status = mapSyncAllResultToStatus(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			'startup',
+			5,
+			CANONICAL_NOW,
+			CANONICAL_NOW,
+		);
+
+		expect(status).toMatchObject({
+			result: 'updated',
+			updatedCount: 1,
+			conditions: ['provider-rate-limit'],
+			stop: {
+				kind: 'provider-rate-limit',
+				skippedCount: 0,
+				nextPermittedAt: RATE_LIMIT,
+			},
+		});
+	});
+
+	it('does not attach a polling boundary to an incompatibility-only stop', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'failed', reason: 'provider' },
+						providerWideStop: 'incompatibility',
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { pollNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+		);
+		await view.settings.load();
+
+		const result = await view.coordinator.trigger('startup');
+
+		expect(result).toMatchObject({
+			kind: 'attempted',
+			status: {
+				result: 'failed',
+				conditions: ['provider-incompatibility'],
+				stop: { kind: 'provider-incompatibility', skippedCount: 0 },
+			},
+		});
+		expect(
+			view.saved.at(-1)?.automaticSync.lastAutomaticSync,
+		).toMatchObject({
+			stop: { kind: 'provider-incompatibility', skippedCount: 0 },
+		});
+	});
+
+	it('suppresses an unresolved warning after its notice is recorded', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({
+				syncOnStartup: true,
+				periodicSyncEnabled: true,
+			}),
+		);
+		await view.settings.load();
+
+		const first = await view.coordinator.trigger('startup');
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+		expect(first.newConditions).toEqual(['provider-rate-limit']);
+		expect(
+			await view.settings.recordAutomaticNoticeShown(
+				first.noticeGenerations,
+				first.noticeClaimId,
+				first.newConditions,
+			),
+		).toMatchObject({ kind: 'saved' });
+
+		const repeated = await view.coordinator.trigger('startup');
+
+		expect(repeated).toMatchObject({
+			kind: 'attempted',
+			newConditions: [],
+		});
+		const state = view.settings.getSettingsState();
+		expect(
+			state.kind === 'ready'
+				? state.settings.automaticSync.reportedUnresolvedConditions
+				: [],
+		).toEqual(['provider-rate-limit']);
+	});
+
+	it('does not hand off a condition already awaiting notice acknowledgement', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({
+				syncOnStartup: true,
+				periodicSyncEnabled: true,
+			}),
+		);
+		await view.settings.load();
+
+		const first = await view.coordinator.trigger('startup');
+		const overlapping = await view.coordinator.trigger('periodic');
+
+		expect(first).toMatchObject({
+			kind: 'attempted',
+			newConditions: ['provider-rate-limit'],
+		});
+		expect(overlapping).toMatchObject({
+			kind: 'attempted',
+			newConditions: [],
+		});
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		await view.settings.releaseAutomaticNoticeClaim(
+			first.noticeGenerations,
+			first.noticeClaimId,
+			first.newConditions,
+		);
+		const retried = await view.coordinator.trigger('periodic');
+		expect(retried).toMatchObject({
+			kind: 'attempted',
+			newConditions: ['provider-rate-limit'],
+		});
+		if (retried.kind !== 'attempted')
+			throw new Error('expected a retried automatic sync');
+		expect(retried.noticeClaimId).not.toBe(first.noticeClaimId);
+
+		await view.settings.recordAutomaticNoticeShown(
+			first.noticeGenerations,
+			first.noticeClaimId,
+			first.newConditions,
+		);
+		await view.settings.releaseAutomaticNoticeClaim(
+			first.noticeGenerations,
+			first.noticeClaimId,
+			first.newConditions,
+		);
+		const stillClaimed = await view.coordinator.trigger('periodic');
+		expect(stillClaimed).toMatchObject({
+			kind: 'attempted',
+			newConditions: [],
+		});
+
+		await view.settings.releaseAutomaticNoticeClaim(
+			retried.noticeGenerations,
+			retried.noticeClaimId,
+			retried.newConditions,
+		);
+		const released = await view.coordinator.trigger('periodic');
+		expect(released).toMatchObject({
+			kind: 'attempted',
+			newConditions: ['provider-rate-limit'],
+		});
+	});
+
+	it('ignores a notice acknowledgement after its condition state changes', async () => {
+		for (const change of ['preference', 'resolution'] as const) {
+			const view = applicationFor(
+				{
+					kind: 'completed',
+					outcomes: [
+						{
+							username: 'octocat',
+							result: { kind: 'updated' },
+							providerObservation: {
+								requestAttempted: true,
+								policyValid: true,
+								observedAt: CANONICAL_NOW,
+								policy: { rateLimitNotBefore: RATE_LIMIT },
+							},
+						},
+					],
+				},
+				readySettings({ syncOnStartup: true }),
+			);
+			await view.settings.load();
+			const first = await view.coordinator.trigger('startup');
+			if (first.kind !== 'attempted')
+				throw new Error('expected an attempted automatic sync');
+
+			if (change === 'preference')
+				await view.settings.saveAutomaticPreferences({
+					noticePreference: 'all-results',
+				});
+			else
+				await view.settings.applyResolvedConditionsWithinMutation([
+					'provider-rate-limit',
+				]);
+
+			await view.settings.recordAutomaticNoticeShown(
+				first.noticeGenerations,
+				first.noticeClaimId,
+				first.newConditions,
+			);
+
+			const state = view.settings.getSettingsState();
+			expect(
+				state.kind === 'ready'
+					? state.settings.automaticSync.reportedUnresolvedConditions
+					: [],
+			).toEqual([]);
+		}
+	});
+
+	it('rejects a notice after automatic evidence resolves its condition', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+		);
+		await view.settings.load();
+		const first = await view.coordinator.trigger('startup');
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		view.settings.updateAutomaticStatusInMemory(
+			statusPatch({
+				triggerSequence: 2,
+				result: 'busy',
+				updatedCount: 0,
+				conditions: [],
+			}),
+		);
+		await view.settings.applyAutomaticSyncUpdateWithinMutation({
+			status: statusPatch({
+				triggerSequence: 3,
+				result: 'unchanged',
+				updatedCount: 0,
+				unchangedCount: 1,
+				conditions: [],
+			}),
+			resolvedConditions: ['settings-recovery', 'provider-rate-limit'],
+		});
+
+		await view.settings.recordAutomaticNoticeShown(
+			first.noticeGenerations,
+			first.noticeClaimId,
+			first.newConditions,
+		);
+
+		const state = view.settings.getSettingsState();
+		expect(
+			state.kind === 'ready'
+				? state.settings.automaticSync.reportedUnresolvedConditions
+				: [],
+		).toEqual([]);
+	});
+
+	it('keeps a warning acknowledgement valid after unrelated resolution evidence', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+		);
+		await view.settings.load();
+		const first = await view.coordinator.trigger('startup');
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		view.settings.updateAutomaticStatusInMemory(
+			statusPatch({
+				triggerSequence: 2,
+				result: 'busy',
+				updatedCount: 0,
+				conditions: [],
+			}),
+		);
+		await view.settings.applyResolvedConditionsWithinMutation([
+			'settings-recovery',
+		]);
+		await view.settings.recordAutomaticNoticeShown(
+			first.noticeGenerations,
+			first.noticeClaimId,
+			first.newConditions,
+		);
+
+		const state = view.settings.getSettingsState();
+		expect(
+			state.kind === 'ready'
+				? state.settings.automaticSync.reportedUnresolvedConditions
+				: [],
+		).toEqual(['provider-rate-limit']);
+	});
+
+	it('ignores a notice acknowledgement from an unloaded plugin', async () => {
+		let current = true;
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+			{ isCurrent: () => current },
+		);
+		await view.settings.load();
+		const result = await view.coordinator.trigger('startup');
+		if (result.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		current = false;
+		await expect(
+			view.settings.recordAutomaticNoticeShown(
+				result.noticeGenerations,
+				result.noticeClaimId,
+				result.newConditions,
+			),
+		).resolves.toMatchObject({ kind: 'internal-failure' });
+		expect(view.settings.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				automaticSync: { reportedUnresolvedConditions: [] },
 			},
 		});
 	});

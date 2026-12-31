@@ -597,6 +597,72 @@ describe('Obsidian note persistence path and target boundaries', () => {
 		);
 	});
 
+	it('does not create a destination after unload while a parent folder write settles', async () => {
+		fakeVault.getAbstractFileByPath.mockReturnValue(undefined);
+		let current = true;
+		let releaseFolder!: () => void;
+		let folderWriteStarted!: () => void;
+		const folderGate = new Promise<void>((resolve) => {
+			releaseFolder = resolve;
+		});
+		const folderStarted = new Promise<void>((resolve) => {
+			folderWriteStarted = resolve;
+		});
+		fakeVault.createFolder.mockImplementation(async () => {
+			folderWriteStarted();
+			await folderGate;
+		});
+
+		const pending = notes.prepareAssociation(
+			'People/octocat.md',
+			IDENTITY,
+			() => ({ kind: 'reuse' }),
+			() => current,
+		);
+		await folderStarted;
+		current = false;
+		releaseFolder();
+
+		await expect(pending).resolves.toEqual({ kind: 'interrupted' });
+		expect(fakeVault.createFolder).toHaveBeenCalledOnce();
+		expect(fakeVault.create).not.toHaveBeenCalled();
+	});
+
+	it('does not start association writes after unload during note preflight', async () => {
+		const target = new FakeTFile('People/octocat.md');
+		fakeVault.getAbstractFileByPath.mockReturnValue(target);
+		let current = true;
+		let releaseRead!: () => void;
+		let readStarted!: () => void;
+		const readGate = new Promise<void>((resolve) => {
+			releaseRead = resolve;
+		});
+		const started = new Promise<void>((resolve) => {
+			readStarted = resolve;
+		});
+		fakeVault.read.mockImplementation(async () => {
+			readStarted();
+			await readGate;
+			return VALID_NOTE;
+		});
+		const processFrontMatter = vi.fn(async () => undefined);
+		notes = adapter(fakeVault, { processFrontMatter });
+
+		const pending = notes.prepareAssociation(
+			'People/octocat.md',
+			IDENTITY,
+			() => ({ kind: 'initialize', markdown: 'initialized' }),
+			() => current,
+		);
+		await started;
+		current = false;
+		releaseRead();
+
+		await expect(pending).resolves.toEqual({ kind: 'interrupted' });
+		expect(processFrontMatter).not.toHaveBeenCalled();
+		expect(fakeVault.process).not.toHaveBeenCalled();
+	});
+
 	it('fails before creating folders when the folder API is unavailable', async () => {
 		fakeVault.getAbstractFileByPath.mockReturnValue(undefined);
 		requireApiVersion.mockReturnValue(false);

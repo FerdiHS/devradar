@@ -338,6 +338,8 @@ resolution evidence even when the preference suppresses the notice or a later
 trigger supersedes this run's latest-status record. Persist this suppression
 update under the mutation boundary as described above. A condition already in
 the reported set does not become reportable again until resolved.
+Claim new categories under the mutation boundary before returning the notice
+handoff; release claims when the notice is not shown.
 
 | Condition                  | Evidence that resolves it                                                                                                                                                                  | What does not resolve it                                                                                                              |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
