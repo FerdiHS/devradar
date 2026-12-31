@@ -595,6 +595,74 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		);
 	});
 
+	it('keeps startup pending until provider-policy recovery completes', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		let releasePolicyWrite!: () => void;
+		let policyWriteStarted!: () => void;
+		const pendingPolicyWrite = new Promise<void>((resolve) => {
+			releasePolicyWrite = resolve;
+		});
+		const policyWriteStartedPromise = new Promise<void>((resolve) => {
+			policyWriteStarted = resolve;
+		});
+		let writes = 0;
+		const saveData = vi.fn(async () => {
+			writes += 1;
+			if (writes === 1) throw new Error('initial settings write failed');
+			if (writes === 2) {
+				policyWriteStarted();
+				await pendingPolicyWrite;
+				throw new Error('provider policy reconciliation failed');
+			}
+		});
+		const plugin = fakePlugin(async () => startupEnabled, saveData);
+
+		await plugin.onload();
+		const hostState = getObsidianHostCoordination(plugin.app);
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore: new Date(Date.now() + 60_000).toISOString(),
+		});
+		const syncAll = (
+			plugin as unknown as {
+				syncAllApplication: {
+					syncAllWithinMutation: () => Promise<SyncAllResult>;
+				};
+			}
+		).syncAllApplication;
+		const sync = vi.spyOn(syncAll, 'syncAllWithinMutation');
+
+		await plugin.saveActivityFamilies(['push']);
+		expect(plugin.getSettingsState().kind).toBe('recovery');
+
+		const retry = plugin.retrySettingsLoad();
+		await policyWriteStartedPromise;
+		plugin.fireWorkspaceReady();
+		expect(sync).not.toHaveBeenCalled();
+
+		releasePolicyWrite();
+		await retry;
+		expect(plugin.getSettingsState().kind).toBe('recovery');
+
+		await plugin.retrySettingsLoad();
+		await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() =>
+			expect(plugin.getSettingsState()).toMatchObject({
+				kind: 'ready',
+				settings: {
+					automaticSync: {
+						lastAutomaticSync: {
+							trigger: 'startup',
+							result: 'empty',
+						},
+					},
+				},
+			}),
+		);
+	});
+
 	it('does not register startup readiness on Mobile', async () => {
 		obsidianPlatform.isMobileApp = true;
 		const startupEnabled = {

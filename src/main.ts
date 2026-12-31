@@ -109,6 +109,7 @@ export default class DevRadarPlugin extends Plugin {
 	private syncAllApplication!: SyncAllApplication;
 	private automaticSyncCoordinator!: AutomaticSyncCoordinator;
 	private startupSyncLifecycle?: StartupSyncLifecycle;
+	private providerPolicyRecoveryCount = 0;
 	private mutationGuard!: ApplicationMutationGuard;
 	private lifecycle?: LifecycleToken;
 	private syncPending = false;
@@ -155,7 +156,7 @@ export default class DevRadarPlugin extends Plugin {
 				},
 			);
 		await this.settingsApplication.load();
-		await this.providerPolicyRecoveryApplication.reconcile();
+		await this.reconcileProviderPolicy();
 		const github = new GitHubAdapter({
 			pluginVersion: this.manifest.version,
 			transport: createObsidianGitHubTransport(this.manifest.version),
@@ -266,14 +267,23 @@ export default class DevRadarPlugin extends Plugin {
 
 	async retrySettingsLoad(): Promise<void> {
 		await this.settingsApplication.retrySettingsLoad();
-		await this.providerPolicyRecoveryApplication.reconcile();
+		await this.reconcileProviderPolicy();
 		this.registerStartupSyncWhenReady();
 	}
 
 	async resetSettings(): Promise<void> {
 		await this.settingsApplication.resetSettings();
-		await this.providerPolicyRecoveryApplication.reconcile();
+		await this.reconcileProviderPolicy();
 		this.registerStartupSyncWhenReady();
+	}
+
+	private async reconcileProviderPolicy(): Promise<void> {
+		this.providerPolicyRecoveryCount += 1;
+		try {
+			await this.providerPolicyRecoveryApplication.reconcile();
+		} finally {
+			this.providerPolicyRecoveryCount -= 1;
+		}
 	}
 
 	async saveActivityFamilies(
@@ -350,7 +360,12 @@ export default class DevRadarPlugin extends Plugin {
 				isCurrent: () => this.lifecycle?.isCurrent() ?? false,
 				isReady: () =>
 					this.settingsApplication.getSettingsState().kind ===
-					'ready',
+						'ready' &&
+					!this.settingsApplication.isRecoveryActionPending() &&
+					this.providerPolicyRecoveryCount === 0 &&
+					!hasPendingProviderPolicy(
+						getObsidianHostCoordination(this.app),
+					),
 				trigger: async () => {
 					const result = await this.triggerAutomaticSync('startup');
 					if (
