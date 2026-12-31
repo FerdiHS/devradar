@@ -134,7 +134,9 @@ function latestPicker(): (typeof modalState.instances)[number] {
 
 type FakePlugin = DevRadarPlugin & {
 	loadData: () => Promise<unknown>;
+	fireWorkspaceReady: () => void;
 	app: {
+		workspace: { onLayoutReady: ReturnType<typeof vi.fn> };
 		vault: {
 			adapter: { exists: () => Promise<boolean> };
 			getAbstractFileByPath: ReturnType<typeof vi.fn>;
@@ -155,6 +157,7 @@ type FakePluginOptions = {
 	exists?: () => Promise<boolean>;
 	pluginDir?: string;
 	getAbstractFileByPath?: (path: string) => unknown;
+	workspaceReady?: boolean;
 };
 
 function fakePlugin(
@@ -163,7 +166,14 @@ function fakePlugin(
 	options: FakePluginOptions = {},
 ): FakePlugin {
 	const plugin = new DevRadarPlugin({} as never, {} as never) as FakePlugin;
+	const workspaceReadyCallbacks: Array<() => void> = [];
 	plugin.app = {
+		workspace: {
+			onLayoutReady: vi.fn((callback: () => void) => {
+				if (options.workspaceReady) callback();
+				else workspaceReadyCallbacks.push(callback);
+			}),
+		},
 		vault: {
 			adapter: { exists: options.exists ?? (async () => false) },
 			getAbstractFileByPath: vi.fn(
@@ -181,6 +191,9 @@ function fakePlugin(
 		dir: options.pluginDir ?? '.test-config/plugins/devradar-local',
 	} as FakePlugin['manifest'];
 	plugin.loadData = loadData;
+	plugin.fireWorkspaceReady = () => {
+		for (const callback of workspaceReadyCallbacks) callback();
+	};
 	plugin.saveData = saveData;
 	plugin.addSettingTab = vi.fn() as FakePlugin['addSettingTab'];
 	plugin.addCommand = vi.fn() as FakePlugin['addCommand'];
@@ -408,6 +421,128 @@ describe('DevRadarPlugin settings lifecycle', () => {
 			kind: 'recovery',
 			diagnostic: { kind: 'read-failure' },
 		});
+	});
+
+	it('starts one startup trigger after settings and workspace readiness', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
+		expect(trigger).not.toHaveBeenCalled();
+
+		plugin.fireWorkspaceReady();
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).toHaveBeenCalledTimes(1);
+		expect(trigger).toHaveBeenCalledWith('startup');
+	});
+
+	it('cancels a pending startup callback when the saved preference is disabled', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		await plugin.saveAutomaticPreferences({ syncOnStartup: false });
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).not.toHaveBeenCalled();
+	});
+
+	it('does not create a delayed startup run when enabled after readiness', async () => {
+		const plugin = fakePlugin(async () => EMPTY);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		plugin.fireWorkspaceReady();
+		await plugin.saveAutomaticPreferences({ syncOnStartup: true });
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).not.toHaveBeenCalled();
+	});
+
+	it('waits for settings recovery before registering startup readiness', async () => {
+		let reads = 0;
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(
+			async () => {
+				reads += 1;
+				if (reads === 1) throw new Error('settings unavailable');
+				return startupEnabled;
+			},
+			async () => undefined,
+			{ workspaceReady: true },
+		);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(0);
+		expect(trigger).not.toHaveBeenCalled();
+
+		await plugin.retrySettingsLoad();
+
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
+		expect(trigger).toHaveBeenCalledTimes(1);
+		expect(trigger).toHaveBeenCalledWith('startup');
+	});
+
+	it('does not register startup readiness on Mobile', async () => {
+		obsidianPlatform.isMobileApp = true;
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(
+			async () => startupEnabled,
+			async () => undefined,
+			{
+				workspaceReady: true,
+			},
+		);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(0);
+		expect(trigger).not.toHaveBeenCalled();
+	});
+
+	it('cancels startup readiness on unload', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		plugin.onunload();
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).not.toHaveBeenCalled();
 	});
 
 	it('does not reset non-resettable recovery states', async () => {

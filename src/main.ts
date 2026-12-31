@@ -22,6 +22,7 @@ import {
 	type LifecycleToken,
 } from './adapters/obsidian-host-coordination';
 import { ProviderPolicyRecoveryApplication } from './application/provider-policy-recovery';
+import { StartupSyncLifecycle } from './application/startup-sync-lifecycle';
 import {
 	AutomaticSyncCoordinator,
 	type AutomaticSyncOrigin,
@@ -107,6 +108,7 @@ export default class DevRadarPlugin extends Plugin {
 	private syncOneApplication!: SyncOneApplication;
 	private syncAllApplication!: SyncAllApplication;
 	private automaticSyncCoordinator!: AutomaticSyncCoordinator;
+	private startupSyncLifecycle?: StartupSyncLifecycle;
 	private mutationGuard!: ApplicationMutationGuard;
 	private lifecycle?: LifecycleToken;
 	private syncPending = false;
@@ -246,9 +248,11 @@ export default class DevRadarPlugin extends Plugin {
 			callback: () => this.startSyncAll(),
 		});
 		this.addSettingTab(new DevRadarSettingTab(this.app, this, this));
+		this.registerStartupSyncWhenReady();
 	}
 
 	onunload(): void {
+		this.startupSyncLifecycle?.invalidate();
 		this.lifecycle?.invalidate();
 	}
 
@@ -263,11 +267,13 @@ export default class DevRadarPlugin extends Plugin {
 	async retrySettingsLoad(): Promise<void> {
 		await this.settingsApplication.retrySettingsLoad();
 		await this.providerPolicyRecoveryApplication.reconcile();
+		this.registerStartupSyncWhenReady();
 	}
 
 	async resetSettings(): Promise<void> {
 		await this.settingsApplication.resetSettings();
 		await this.providerPolicyRecoveryApplication.reconcile();
+		this.registerStartupSyncWhenReady();
 	}
 
 	async saveActivityFamilies(
@@ -279,7 +285,11 @@ export default class DevRadarPlugin extends Plugin {
 	async saveAutomaticPreferences(
 		change: import('./application/settings').AutomaticSyncPreferenceChange,
 	): Promise<import('./application/settings').SettingsSaveResult> {
-		return this.settingsApplication.saveAutomaticPreferences(change);
+		const result =
+			await this.settingsApplication.saveAutomaticPreferences(change);
+		if (result.kind === 'saved' && change.syncOnStartup !== undefined)
+			this.startupSyncLifecycle?.setEnabled(change.syncOnStartup);
+		return result;
 	}
 
 	isFollowPending(): boolean {
@@ -322,6 +332,30 @@ export default class DevRadarPlugin extends Plugin {
 		origin: AutomaticSyncOrigin,
 	): Promise<import('./application/automatic-sync').AutomaticTriggerResult> {
 		return this.automaticSyncCoordinator.trigger(origin);
+	}
+
+	private registerStartupSyncWhenReady(): void {
+		if (!this.lifecycle?.isCurrent() || isMobilePlatform()) return;
+		const state = this.settingsApplication.getSettingsState();
+		if (state.kind !== 'ready') return;
+		if (this.startupSyncLifecycle) {
+			this.startupSyncLifecycle.setEnabled(
+				state.settings.automaticSync.syncOnStartup,
+			);
+			return;
+		}
+
+		const startupSyncLifecycle = new StartupSyncLifecycle(
+			{
+				isCurrent: () => this.lifecycle?.isCurrent() ?? false,
+				trigger: () => this.triggerAutomaticSync('startup'),
+			},
+			state.settings.automaticSync.syncOnStartup,
+		);
+		this.startupSyncLifecycle = startupSyncLifecycle;
+		this.app.workspace.onLayoutReady(() =>
+			startupSyncLifecycle.onWorkspaceReady(),
+		);
 	}
 
 	async recordAutomaticNoticeShown(
