@@ -150,6 +150,8 @@ export class AutomaticSyncCoordinator {
 							);
 						if (saved.kind !== 'saved')
 							return { kind: 'persistence' as const };
+						if (!this.dependencies.lifecycle.isCurrent())
+							return { kind: 'interrupted' as const };
 						if (result.kind === 'empty')
 							return {
 								kind: 'skipped' as const,

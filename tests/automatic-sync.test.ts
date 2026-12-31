@@ -58,6 +58,7 @@ function applicationFor(
 	result: SyncAllResult,
 	initial = readySettings(),
 	lifecycle: { isCurrent: () => boolean } = { isCurrent: () => true },
+	hooks: { beforeSave?: () => Promise<void> } = {},
 ) {
 	const saved: DevRadarSettingsV4[] = [];
 	const persistence: SettingsPersistence = {
@@ -68,6 +69,7 @@ function applicationFor(
 		}),
 		save: async (candidate) => {
 			const settings = candidate as DevRadarSettingsV4;
+			await hooks.beforeSave?.();
 			saved.push(settings);
 			return { kind: 'saved', settings };
 		},
@@ -92,6 +94,60 @@ function applicationFor(
 }
 
 describe('automatic sync coordination', () => {
+	it('does not hand off a notice when unload occurs during status persistence', async () => {
+		let current = true;
+		let releaseSave!: () => void;
+		let statusSaveStarted!: () => void;
+		const saveGate = new Promise<void>((resolve) => {
+			releaseSave = resolve;
+		});
+		const saveStarted = new Promise<void>((resolve) => {
+			statusSaveStarted = resolve;
+		});
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+			{ isCurrent: () => current },
+			{
+				beforeSave: async () => {
+					statusSaveStarted();
+					await saveGate;
+				},
+			},
+		);
+		await view.settings.load();
+
+		const pending = view.coordinator.trigger('startup');
+		await saveStarted;
+		current = false;
+		releaseSave();
+
+		await expect(pending).resolves.toEqual({
+			kind: 'not-attempted',
+			reason: 'interrupted',
+		});
+		expect(view.settings.getSettingsState()).toMatchObject({
+			kind: 'ready',
+			settings: {
+				automaticSync: { reportedUnresolvedConditions: [] },
+			},
+		});
+	});
+
 	it('maps empty and top-level failures without guessing selected people', () => {
 		expect(
 			mapSyncAllResultToStatus(
