@@ -326,20 +326,24 @@ export default class DevRadarPlugin extends Plugin {
 
 	async recordAutomaticNoticeShown(
 		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<import('./application/settings').SettingsSaveResult> {
 		return this.settingsApplication.recordAutomaticNoticeShown(
 			generations,
+			claimId,
 			conditions,
 		);
 	}
 
 	async releaseAutomaticNoticeClaim(
 		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<void> {
 		await this.settingsApplication.releaseAutomaticNoticeClaim(
 			generations,
+			claimId,
 			conditions,
 		);
 	}

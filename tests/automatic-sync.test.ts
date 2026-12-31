@@ -286,6 +286,7 @@ describe('automatic sync coordination', () => {
 		expect(
 			await view.settings.recordAutomaticNoticeShown(
 				first.noticeGenerations,
+				first.noticeClaimId,
 				first.newConditions,
 			),
 		).toMatchObject({ kind: 'saved' });
@@ -344,10 +345,41 @@ describe('automatic sync coordination', () => {
 
 		await view.settings.releaseAutomaticNoticeClaim(
 			first.noticeGenerations,
+			first.noticeClaimId,
 			first.newConditions,
 		);
 		const retried = await view.coordinator.trigger('periodic');
 		expect(retried).toMatchObject({
+			kind: 'attempted',
+			newConditions: ['provider-rate-limit'],
+		});
+		if (retried.kind !== 'attempted')
+			throw new Error('expected a retried automatic sync');
+		expect(retried.noticeClaimId).not.toBe(first.noticeClaimId);
+
+		await view.settings.recordAutomaticNoticeShown(
+			first.noticeGenerations,
+			first.noticeClaimId,
+			first.newConditions,
+		);
+		await view.settings.releaseAutomaticNoticeClaim(
+			first.noticeGenerations,
+			first.noticeClaimId,
+			first.newConditions,
+		);
+		const stillClaimed = await view.coordinator.trigger('periodic');
+		expect(stillClaimed).toMatchObject({
+			kind: 'attempted',
+			newConditions: [],
+		});
+
+		await view.settings.releaseAutomaticNoticeClaim(
+			retried.noticeGenerations,
+			retried.noticeClaimId,
+			retried.newConditions,
+		);
+		const released = await view.coordinator.trigger('periodic');
+		expect(released).toMatchObject({
 			kind: 'attempted',
 			newConditions: ['provider-rate-limit'],
 		});
@@ -389,6 +421,7 @@ describe('automatic sync coordination', () => {
 
 			await view.settings.recordAutomaticNoticeShown(
 				first.noticeGenerations,
+				first.noticeClaimId,
 				first.newConditions,
 			);
 
@@ -446,6 +479,7 @@ describe('automatic sync coordination', () => {
 
 		await view.settings.recordAutomaticNoticeShown(
 			first.noticeGenerations,
+			first.noticeClaimId,
 			first.newConditions,
 		);
 
@@ -494,6 +528,7 @@ describe('automatic sync coordination', () => {
 		]);
 		await view.settings.recordAutomaticNoticeShown(
 			first.noticeGenerations,
+			first.noticeClaimId,
 			first.newConditions,
 		);
 
@@ -535,6 +570,7 @@ describe('automatic sync coordination', () => {
 		await expect(
 			view.settings.recordAutomaticNoticeShown(
 				result.noticeGenerations,
+				result.noticeClaimId,
 				result.newConditions,
 			),
 		).resolves.toMatchObject({ kind: 'internal-failure' });

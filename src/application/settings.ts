@@ -95,13 +95,18 @@ export type SettingsAuthority = SettingsApplicationHost & {
 	claimAutomaticNoticeConditionsWithinMutation(
 		generations: AutomaticNoticeGenerations,
 		conditions: readonly AutomaticSyncCondition[],
-	): AutomaticSyncCondition[];
+	): Readonly<{
+		claimId?: number;
+		conditions: readonly AutomaticSyncCondition[];
+	}>;
 	recordAutomaticNoticeShown(
 		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult>;
 	releaseAutomaticNoticeClaim(
 		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<void>;
 	updateAutomaticStatusInMemory(status: AutomaticSyncResultStatus): void;
@@ -142,8 +147,11 @@ export class SettingsApplication implements SettingsAuthority {
 		diagnostic: { kind: 'unsupported-platform' },
 	};
 	private recoveryAction?: Promise<void>;
-	private pendingAutomaticNoticeConditions =
-		new Set<AutomaticSyncCondition>();
+	private pendingAutomaticNoticeClaims = new Map<
+		AutomaticSyncCondition,
+		number
+	>();
+	private nextAutomaticNoticeClaimId = 0;
 	private automaticNoticeGenerations: Record<AutomaticSyncCondition, number> =
 		{
 			'person-failure': 0,
@@ -178,23 +186,30 @@ export class SettingsApplication implements SettingsAuthority {
 	claimAutomaticNoticeConditionsWithinMutation(
 		generations: AutomaticNoticeGenerations,
 		conditions: readonly AutomaticSyncCondition[],
-	): AutomaticSyncCondition[] {
-		if (this.settingsState.kind !== 'ready') return [];
+	): Readonly<{
+		claimId?: number;
+		conditions: readonly AutomaticSyncCondition[];
+	}> {
+		if (this.settingsState.kind !== 'ready') return { conditions: [] };
 		const reported = new Set(
 			this.settingsState.settings.automaticSync
 				.reportedUnresolvedConditions,
 		);
-		return conditions.filter((condition) => {
+		const claimed = conditions.filter((condition) => {
 			if (
 				generations[condition] !==
 					this.automaticNoticeGenerations[condition] ||
 				reported.has(condition) ||
-				this.pendingAutomaticNoticeConditions.has(condition)
+				this.pendingAutomaticNoticeClaims.has(condition)
 			)
 				return false;
-			this.pendingAutomaticNoticeConditions.add(condition);
 			return true;
 		});
+		if (claimed.length === 0) return { conditions: [] };
+		const claimId = ++this.nextAutomaticNoticeClaimId;
+		for (const condition of claimed)
+			this.pendingAutomaticNoticeClaims.set(condition, claimId);
+		return { claimId, conditions: claimed };
 	}
 
 	async saveCandidate(
@@ -397,6 +412,7 @@ export class SettingsApplication implements SettingsAuthority {
 
 	async recordAutomaticNoticeShown(
 		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult> {
 		return this.mutationGuard.run(async () => {
@@ -407,9 +423,11 @@ export class SettingsApplication implements SettingsAuthority {
 			const current = this.settingsState.settings;
 			const currentConditions = conditions.filter(
 				(condition) =>
+					claimId !== undefined &&
+					this.pendingAutomaticNoticeClaims.get(condition) ===
+						claimId &&
 					generations[condition] ===
-						this.automaticNoticeGenerations[condition] &&
-					this.pendingAutomaticNoticeConditions.has(condition),
+						this.automaticNoticeGenerations[condition],
 			);
 			if (currentConditions.length === 0)
 				return { kind: 'saved', settings: current };
@@ -436,16 +454,23 @@ export class SettingsApplication implements SettingsAuthority {
 
 	async releaseAutomaticNoticeClaim(
 		generations: AutomaticNoticeGenerations,
+		claimId: number | undefined,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<void> {
 		await this.mutationGuard.run(async () => {
-			if (this.lifecycle && !this.lifecycle.isCurrent()) return;
+			if (
+				claimId === undefined ||
+				(this.lifecycle && !this.lifecycle.isCurrent())
+			)
+				return;
 			for (const condition of conditions)
 				if (
+					this.pendingAutomaticNoticeClaims.get(condition) ===
+						claimId &&
 					generations[condition] ===
-					this.automaticNoticeGenerations[condition]
+						this.automaticNoticeGenerations[condition]
 				)
-					this.pendingAutomaticNoticeConditions.delete(condition);
+					this.pendingAutomaticNoticeClaims.delete(condition);
 		});
 	}
 
@@ -538,7 +563,7 @@ export class SettingsApplication implements SettingsAuthority {
 	): void {
 		for (const condition of new Set(conditions)) {
 			this.automaticNoticeGenerations[condition] += 1;
-			this.pendingAutomaticNoticeConditions.delete(condition);
+			this.pendingAutomaticNoticeClaims.delete(condition);
 		}
 	}
 }

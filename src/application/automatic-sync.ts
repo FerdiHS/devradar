@@ -29,6 +29,7 @@ export type AutomaticTriggerResult =
 			noticePreference: AutomaticSyncSettingsV1['noticePreference'];
 			newConditions: readonly AutomaticSyncCondition[];
 			noticeGenerations: AutomaticNoticeGenerations;
+			noticeClaimId?: number;
 	  }>
 	| Readonly<{ kind: 'busy'; status: AutomaticSyncResultStatus }>
 	| Readonly<{
@@ -174,9 +175,9 @@ export class AutomaticSyncCoordinator {
 							current.settings.automaticSync.noticePreference;
 						const noticeGenerations =
 							this.dependencies.settings.getAutomaticNoticeGenerations();
-						const newConditions =
+						const noticeClaim =
 							noticePreference === 'disabled'
-								? []
+								? { conditions: [] as const }
 								: this.dependencies.settings.claimAutomaticNoticeConditionsWithinMutation(
 										noticeGenerations,
 										status.conditions,
@@ -185,8 +186,11 @@ export class AutomaticSyncCoordinator {
 							kind: 'attempted' as const,
 							status,
 							noticePreference,
-							newConditions,
+							newConditions: noticeClaim.conditions,
 							noticeGenerations,
+							...(noticeClaim.claimId === undefined
+								? {}
+								: { noticeClaimId: noticeClaim.claimId }),
 						};
 					},
 				);
