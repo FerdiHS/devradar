@@ -587,6 +587,21 @@ describe('FollowManagementApplication.changeNotePath', () => {
 		expect(view.noteContents.has('People/new-octocat.md')).toBe(true);
 	});
 
+	it('does not report a destination when preparation was interrupted', async () => {
+		const view = harness(settings(), {
+			lifecycle: { isCurrent: () => true },
+			notePreparation: { kind: 'interrupted' },
+		});
+
+		const result = await view.app.changeNotePath(
+			'42',
+			'People/new-octocat.md',
+		);
+
+		expect(result).toEqual({ kind: 'failed', reason: 'interrupted' });
+		expect(view.save).not.toHaveBeenCalled();
+	});
+
 	it.each(['created', 'initialized', 'reused'] as const)(
 		'prepares a %s destination before saving only the selected path change',
 		async (disposition) => {

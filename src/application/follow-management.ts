@@ -290,18 +290,18 @@ export class FollowManagementApplication {
 				} catch {
 					return notePathFailed('internal');
 				}
+				if (preparation.kind === 'interrupted')
+					return notePathFailed('interrupted');
+				if (preparation.kind === 'failed')
+					return notePathFailed('note');
+
 				const preparedDestination: PreparedNotePathDestination = {
 					username: selected.username,
 					previousPath: selected.notePath,
 					preparedPath: notePath,
 				};
-				if (
-					preparation.kind === 'interrupted' ||
-					!this.isLifecycleCurrent()
-				)
+				if (!this.isLifecycleCurrent())
 					return notePathFailed('interrupted', preparedDestination);
-				if (preparation.kind === 'failed')
-					return notePathFailed('note');
 
 				const candidate: DevRadarSettingsV4 = {
 					...state.settings,
