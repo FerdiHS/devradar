@@ -10,6 +10,13 @@ import {
 import type { ActivityFamily } from '../domain/activity';
 import type { ApplicationMutationGuard } from './mutation-guard';
 
+const AUTOMATIC_SYNC_CONDITIONS: readonly AutomaticSyncCondition[] = [
+	'person-failure',
+	'provider-rate-limit',
+	'provider-incompatibility',
+	'settings-recovery',
+];
+
 export type SettingsRecoveryClassification =
 	'ordinary-malformed' | 'future-schema' | 'unclassifiable';
 
@@ -64,7 +71,7 @@ export type SettingsApplicationHost = {
 };
 
 export type SettingsAuthority = SettingsApplicationHost & {
-	getAutomaticNoticeGeneration(): number;
+	getAutomaticNoticeGenerations(): AutomaticNoticeGenerations;
 	saveCandidate(candidate: DevRadarSettingsV4): Promise<SettingsSaveResult>;
 	saveCandidateWithinMutation(
 		candidate: DevRadarSettingsV4,
@@ -86,7 +93,7 @@ export type SettingsAuthority = SettingsApplicationHost & {
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult>;
 	recordAutomaticNoticeShown(
-		generation: number,
+		generations: AutomaticNoticeGenerations,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult>;
 	updateAutomaticStatusInMemory(status: AutomaticSyncResultStatus): void;
@@ -108,6 +115,10 @@ export type AutomaticSyncUpdate = Readonly<{
 	persistSameSequence?: boolean;
 }>;
 
+export type AutomaticNoticeGenerations = Readonly<
+	Record<AutomaticSyncCondition, number>
+>;
+
 export function isResettableSettingsDiagnostic(
 	diagnostic: SettingsRecoveryDiagnostic,
 ): boolean {
@@ -123,7 +134,13 @@ export class SettingsApplication implements SettingsAuthority {
 		diagnostic: { kind: 'unsupported-platform' },
 	};
 	private recoveryAction?: Promise<void>;
-	private automaticNoticeGeneration = 0;
+	private automaticNoticeGenerations: Record<AutomaticSyncCondition, number> =
+		{
+			'person-failure': 0,
+			'provider-rate-limit': 0,
+			'provider-incompatibility': 0,
+			'settings-recovery': 0,
+		};
 
 	constructor(
 		private readonly persistence: SettingsPersistence | undefined,
@@ -144,8 +161,8 @@ export class SettingsApplication implements SettingsAuthority {
 		return this.settingsState;
 	}
 
-	getAutomaticNoticeGeneration(): number {
-		return this.automaticNoticeGeneration;
+	getAutomaticNoticeGenerations(): AutomaticNoticeGenerations {
+		return { ...this.automaticNoticeGenerations };
 	}
 
 	async saveCandidate(
@@ -182,14 +199,21 @@ export class SettingsApplication implements SettingsAuthority {
 								},
 							}
 						: result.settings;
-				if (
-					current.kind === 'ready' &&
-					automaticNoticeStateChanged(
-						current.settings.automaticSync,
-						settings.automaticSync,
-					)
-				)
-					this.automaticNoticeGeneration += 1;
+				if (current.kind === 'ready') {
+					const previous = current.settings.automaticSync;
+					const next = settings.automaticSync;
+					if (previous.noticePreference !== next.noticePreference)
+						this.advanceAutomaticNoticeGenerations(
+							AUTOMATIC_SYNC_CONDITIONS,
+						);
+					else
+						this.advanceAutomaticNoticeGenerations(
+							changedConditions(
+								previous.reportedUnresolvedConditions,
+								next.reportedUnresolvedConditions,
+							),
+						);
+				}
 				this.settingsState = { kind: 'ready', settings };
 				return settings === result.settings
 					? result
@@ -286,8 +310,10 @@ export class SettingsApplication implements SettingsAuthority {
 			!statusIsNewer &&
 			reportedUnresolvedConditions.length ===
 				automaticSync.reportedUnresolvedConditions.length
-		)
+		) {
+			this.advanceAutomaticNoticeGenerations(update.resolvedConditions);
 			return { kind: 'saved', settings: current };
+		}
 
 		const candidate: DevRadarSettingsV4 = {
 			...current,
@@ -301,7 +327,10 @@ export class SettingsApplication implements SettingsAuthority {
 			!validatePersistedSettingsV4(candidate, new Date().toISOString()).ok
 		)
 			return { kind: 'internal-failure' };
-		return this.saveCandidateWithinMutation(candidate);
+		const saved = await this.saveCandidateWithinMutation(candidate);
+		if (saved.kind === 'saved')
+			this.advanceAutomaticNoticeGenerations(update.resolvedConditions);
+		return saved;
 	}
 
 	async applyResolvedConditionsWithinMutation(
@@ -309,7 +338,6 @@ export class SettingsApplication implements SettingsAuthority {
 	): Promise<SettingsSaveResult> {
 		if (this.settingsState.kind !== 'ready')
 			return { kind: 'internal-failure' };
-		if (conditions.length > 0) this.automaticNoticeGeneration += 1;
 		const current = this.settingsState.settings;
 		const resolved = new Set(conditions);
 		const reportedUnresolvedConditions =
@@ -319,19 +347,24 @@ export class SettingsApplication implements SettingsAuthority {
 		if (
 			reportedUnresolvedConditions.length ===
 			current.automaticSync.reportedUnresolvedConditions.length
-		)
+		) {
+			this.advanceAutomaticNoticeGenerations(conditions);
 			return { kind: 'saved', settings: current };
-		return this.saveCandidateWithinMutation({
+		}
+		const saved = await this.saveCandidateWithinMutation({
 			...current,
 			automaticSync: {
 				...current.automaticSync,
 				reportedUnresolvedConditions,
 			},
 		});
+		if (saved.kind === 'saved')
+			this.advanceAutomaticNoticeGenerations(conditions);
+		return saved;
 	}
 
 	async recordAutomaticNoticeShown(
-		generation: number,
+		generations: AutomaticNoticeGenerations,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<SettingsSaveResult> {
 		return this.mutationGuard.run(async () => {
@@ -340,12 +373,17 @@ export class SettingsApplication implements SettingsAuthority {
 			if (this.settingsState.kind !== 'ready')
 				return { kind: 'internal-failure' };
 			const current = this.settingsState.settings;
-			if (generation !== this.automaticNoticeGeneration)
+			const currentConditions = conditions.filter(
+				(condition) =>
+					generations[condition] ===
+					this.automaticNoticeGenerations[condition],
+			);
+			if (currentConditions.length === 0)
 				return { kind: 'saved', settings: current };
 			const reportedUnresolvedConditions = [
 				...new Set([
 					...current.automaticSync.reportedUnresolvedConditions,
-					...conditions,
+					...currentConditions,
 				]),
 			];
 			if (
@@ -371,13 +409,6 @@ export class SettingsApplication implements SettingsAuthority {
 			status.triggerSequence
 		)
 			return;
-		if (
-			!sameConditions(
-				automaticSync.lastAutomaticSync?.conditions ?? [],
-				status.conditions,
-			)
-		)
-			this.automaticNoticeGeneration += 1;
 		this.settingsState = {
 			kind: 'ready',
 			settings: {
@@ -433,7 +464,7 @@ export class SettingsApplication implements SettingsAuthority {
 	private async loadWithinMutation(
 		persistence: SettingsPersistence,
 	): Promise<void> {
-		this.automaticNoticeGeneration += 1;
+		this.advanceAutomaticNoticeGenerations(AUTOMATIC_SYNC_CONDITIONS);
 		try {
 			const result = await persistence.load();
 			if (result.kind !== 'loaded') {
@@ -453,6 +484,13 @@ export class SettingsApplication implements SettingsAuthority {
 			};
 		}
 	}
+
+	private advanceAutomaticNoticeGenerations(
+		conditions: readonly AutomaticSyncCondition[],
+	): void {
+		for (const condition of new Set(conditions))
+			this.automaticNoticeGenerations[condition] += 1;
+	}
 }
 
 const RESET_WARNING =
@@ -465,30 +503,12 @@ const RESET_WARNING =
 	'move, or overwrite any notes; existing DevRadar activity remains in those notes. ' +
 	'Cancel leaves the persisted settings unchanged.';
 
-function automaticNoticeStateChanged(
-	previous: AutomaticSyncSettingsV1,
-	next: AutomaticSyncSettingsV1,
-): boolean {
-	return (
-		previous.noticePreference !== next.noticePreference ||
-		!sameConditions(
-			previous.reportedUnresolvedConditions,
-			next.reportedUnresolvedConditions,
-		) ||
-		!sameConditions(
-			previous.lastAutomaticSync?.conditions ?? [],
-			next.lastAutomaticSync?.conditions ?? [],
-		)
-	);
-}
-
-function sameConditions(
+function changedConditions(
 	left: readonly AutomaticSyncCondition[],
 	right: readonly AutomaticSyncCondition[],
-): boolean {
-	return (
-		left.length === right.length &&
-		left.every((condition, index) => condition === right[index])
+): AutomaticSyncCondition[] {
+	return [...new Set([...left, ...right])].filter(
+		(condition) => left.includes(condition) !== right.includes(condition),
 	);
 }
 

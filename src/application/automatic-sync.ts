@@ -7,7 +7,11 @@ import {
 } from '../domain/settings';
 import { compareCanonicalTimestamps } from '../domain/activity';
 import type { ApplicationMutationGuard } from './mutation-guard';
-import type { SettingsAuthority, SettingsRuntimeState } from './settings';
+import type {
+	AutomaticNoticeGenerations,
+	SettingsAuthority,
+	SettingsRuntimeState,
+} from './settings';
 import type {
 	SyncAllApplication,
 	SyncAllResult,
@@ -24,7 +28,7 @@ export type AutomaticTriggerResult =
 			status: AutomaticSyncResultStatus;
 			noticePreference: AutomaticSyncSettingsV1['noticePreference'];
 			newConditions: readonly AutomaticSyncCondition[];
-			noticeGeneration: number;
+			noticeGenerations: AutomaticNoticeGenerations;
 	  }>
 	| Readonly<{ kind: 'busy'; status: AutomaticSyncResultStatus }>
 	| Readonly<{
@@ -47,7 +51,7 @@ export type AutomaticSyncDependencies = {
 		SettingsAuthority,
 		| 'getSettingsState'
 		| 'applyAutomaticSyncUpdateWithinMutation'
-		| 'getAutomaticNoticeGeneration'
+		| 'getAutomaticNoticeGenerations'
 		| 'updateAutomaticStatusInMemory'
 	>;
 	readonly syncAll: Pick<SyncAllApplication, 'syncAllWithinMutation'>;
@@ -177,8 +181,8 @@ export class AutomaticSyncCoordinator {
 							newConditions: status.conditions.filter(
 								(condition) => !reported.has(condition),
 							),
-							noticeGeneration:
-								this.dependencies.settings.getAutomaticNoticeGeneration(),
+							noticeGenerations:
+								this.dependencies.settings.getAutomaticNoticeGenerations(),
 						};
 					},
 				);

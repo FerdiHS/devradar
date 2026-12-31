@@ -56,6 +56,7 @@ import { ObsidianSettingsPersistence } from './adapters/obsidian-settings';
 import { DevRadarSettingTab } from './settings';
 import type { ActivityFamily } from './domain/activity';
 import type { AutomaticSyncCondition } from './domain/settings';
+import type { AutomaticNoticeGenerations } from './application/settings';
 
 type SyncOnePickerItem = Readonly<{
 	username: string;
@@ -324,11 +325,11 @@ export default class DevRadarPlugin extends Plugin {
 	}
 
 	async recordAutomaticNoticeShown(
-		generation: number,
+		generations: AutomaticNoticeGenerations,
 		conditions: readonly AutomaticSyncCondition[],
 	): Promise<import('./application/settings').SettingsSaveResult> {
 		return this.settingsApplication.recordAutomaticNoticeShown(
-			generation,
+			generations,
 			conditions,
 		);
 	}

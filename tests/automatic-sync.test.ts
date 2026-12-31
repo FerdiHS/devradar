@@ -282,7 +282,7 @@ describe('automatic sync coordination', () => {
 		expect(first.newConditions).toEqual(['provider-rate-limit']);
 		expect(
 			await view.settings.recordAutomaticNoticeShown(
-				first.noticeGeneration,
+				first.noticeGenerations,
 				first.newConditions,
 			),
 		).toMatchObject({ kind: 'saved' });
@@ -336,7 +336,7 @@ describe('automatic sync coordination', () => {
 				]);
 
 			await view.settings.recordAutomaticNoticeShown(
-				first.noticeGeneration,
+				first.noticeGenerations,
 				first.newConditions,
 			);
 
@@ -347,6 +347,110 @@ describe('automatic sync coordination', () => {
 					: [],
 			).toEqual([]);
 		}
+	});
+
+	it('rejects a notice after automatic evidence resolves its condition', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+		);
+		await view.settings.load();
+		const first = await view.coordinator.trigger('startup');
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		view.settings.updateAutomaticStatusInMemory(
+			statusPatch({
+				triggerSequence: 2,
+				result: 'busy',
+				updatedCount: 0,
+				conditions: [],
+			}),
+		);
+		await view.settings.applyAutomaticSyncUpdateWithinMutation({
+			status: statusPatch({
+				triggerSequence: 3,
+				result: 'unchanged',
+				updatedCount: 0,
+				unchangedCount: 1,
+				conditions: [],
+			}),
+			resolvedConditions: ['settings-recovery', 'provider-rate-limit'],
+		});
+
+		await view.settings.recordAutomaticNoticeShown(
+			first.noticeGenerations,
+			first.newConditions,
+		);
+
+		const state = view.settings.getSettingsState();
+		expect(
+			state.kind === 'ready'
+				? state.settings.automaticSync.reportedUnresolvedConditions
+				: [],
+		).toEqual([]);
+	});
+
+	it('keeps a warning acknowledgement valid after unrelated resolution evidence', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({ syncOnStartup: true }),
+		);
+		await view.settings.load();
+		const first = await view.coordinator.trigger('startup');
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		view.settings.updateAutomaticStatusInMemory(
+			statusPatch({
+				triggerSequence: 2,
+				result: 'busy',
+				updatedCount: 0,
+				conditions: [],
+			}),
+		);
+		await view.settings.applyResolvedConditionsWithinMutation([
+			'settings-recovery',
+		]);
+		await view.settings.recordAutomaticNoticeShown(
+			first.noticeGenerations,
+			first.newConditions,
+		);
+
+		const state = view.settings.getSettingsState();
+		expect(
+			state.kind === 'ready'
+				? state.settings.automaticSync.reportedUnresolvedConditions
+				: [],
+		).toEqual(['provider-rate-limit']);
 	});
 
 	it('ignores a notice acknowledgement from an unloaded plugin', async () => {
@@ -378,7 +482,7 @@ describe('automatic sync coordination', () => {
 		current = false;
 		await expect(
 			view.settings.recordAutomaticNoticeShown(
-				result.noticeGeneration,
+				result.noticeGenerations,
 				result.newConditions,
 			),
 		).resolves.toMatchObject({ kind: 'internal-failure' });
