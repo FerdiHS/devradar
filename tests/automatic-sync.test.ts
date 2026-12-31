@@ -272,7 +272,10 @@ describe('automatic sync coordination', () => {
 					},
 				],
 			},
-			readySettings({ syncOnStartup: true }),
+			readySettings({
+				syncOnStartup: true,
+				periodicSyncEnabled: true,
+			}),
 		);
 		await view.settings.load();
 
@@ -299,6 +302,55 @@ describe('automatic sync coordination', () => {
 				? state.settings.automaticSync.reportedUnresolvedConditions
 				: [],
 		).toEqual(['provider-rate-limit']);
+	});
+
+	it('does not hand off a condition already awaiting notice acknowledgement', async () => {
+		const view = applicationFor(
+			{
+				kind: 'completed',
+				outcomes: [
+					{
+						username: 'octocat',
+						result: { kind: 'updated' },
+						providerObservation: {
+							requestAttempted: true,
+							policyValid: true,
+							observedAt: CANONICAL_NOW,
+							policy: { rateLimitNotBefore: RATE_LIMIT },
+						},
+					},
+				],
+			},
+			readySettings({
+				syncOnStartup: true,
+				periodicSyncEnabled: true,
+			}),
+		);
+		await view.settings.load();
+
+		const first = await view.coordinator.trigger('startup');
+		const overlapping = await view.coordinator.trigger('periodic');
+
+		expect(first).toMatchObject({
+			kind: 'attempted',
+			newConditions: ['provider-rate-limit'],
+		});
+		expect(overlapping).toMatchObject({
+			kind: 'attempted',
+			newConditions: [],
+		});
+		if (first.kind !== 'attempted')
+			throw new Error('expected an attempted automatic sync');
+
+		await view.settings.releaseAutomaticNoticeClaim(
+			first.noticeGenerations,
+			first.newConditions,
+		);
+		const retried = await view.coordinator.trigger('periodic');
+		expect(retried).toMatchObject({
+			kind: 'attempted',
+			newConditions: ['provider-rate-limit'],
+		});
 	});
 
 	it('ignores a notice acknowledgement after its condition state changes', async () => {

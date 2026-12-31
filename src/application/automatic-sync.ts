@@ -51,6 +51,7 @@ export type AutomaticSyncDependencies = {
 		SettingsAuthority,
 		| 'getSettingsState'
 		| 'applyAutomaticSyncUpdateWithinMutation'
+		| 'claimAutomaticNoticeConditionsWithinMutation'
 		| 'getAutomaticNoticeGenerations'
 		| 'updateAutomaticStatusInMemory'
 	>;
@@ -118,10 +119,6 @@ export class AutomaticSyncCoordinator {
 
 						const startedAt = this.currentInstant();
 						if (!startedAt) return { kind: 'internal' as const };
-						const reported = new Set(
-							current.settings.automaticSync
-								.reportedUnresolvedConditions,
-						);
 						const result =
 							await this.dependencies.syncAll.syncAllWithinMutation();
 						if (result.kind === 'interrupted')
@@ -173,16 +170,23 @@ export class AutomaticSyncCoordinator {
 								reason: 'provider-policy' as const,
 								status,
 							};
+						const noticePreference =
+							current.settings.automaticSync.noticePreference;
+						const noticeGenerations =
+							this.dependencies.settings.getAutomaticNoticeGenerations();
+						const newConditions =
+							noticePreference === 'disabled'
+								? []
+								: this.dependencies.settings.claimAutomaticNoticeConditionsWithinMutation(
+										noticeGenerations,
+										status.conditions,
+									);
 						return {
 							kind: 'attempted' as const,
 							status,
-							noticePreference:
-								current.settings.automaticSync.noticePreference,
-							newConditions: status.conditions.filter(
-								(condition) => !reported.has(condition),
-							),
-							noticeGenerations:
-								this.dependencies.settings.getAutomaticNoticeGenerations(),
+							noticePreference,
+							newConditions,
+							noticeGenerations,
 						};
 					},
 				);

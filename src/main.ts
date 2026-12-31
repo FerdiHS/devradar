@@ -334,6 +334,16 @@ export default class DevRadarPlugin extends Plugin {
 		);
 	}
 
+	async releaseAutomaticNoticeClaim(
+		generations: AutomaticNoticeGenerations,
+		conditions: readonly AutomaticSyncCondition[],
+	): Promise<void> {
+		await this.settingsApplication.releaseAutomaticNoticeClaim(
+			generations,
+			conditions,
+		);
+	}
+
 	private startSyncOne(): void {
 		if (this.syncPending) {
 			new Notice('A sync is already in progress.');
