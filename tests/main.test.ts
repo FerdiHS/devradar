@@ -134,7 +134,9 @@ function latestPicker(): (typeof modalState.instances)[number] {
 
 type FakePlugin = DevRadarPlugin & {
 	loadData: () => Promise<unknown>;
+	fireWorkspaceReady: () => void;
 	app: {
+		workspace: { onLayoutReady: ReturnType<typeof vi.fn> };
 		vault: {
 			adapter: { exists: () => Promise<boolean> };
 			getAbstractFileByPath: ReturnType<typeof vi.fn>;
@@ -155,6 +157,7 @@ type FakePluginOptions = {
 	exists?: () => Promise<boolean>;
 	pluginDir?: string;
 	getAbstractFileByPath?: (path: string) => unknown;
+	workspaceReady?: boolean;
 };
 
 function fakePlugin(
@@ -163,7 +166,14 @@ function fakePlugin(
 	options: FakePluginOptions = {},
 ): FakePlugin {
 	const plugin = new DevRadarPlugin({} as never, {} as never) as FakePlugin;
+	const workspaceReadyCallbacks: Array<() => void> = [];
 	plugin.app = {
+		workspace: {
+			onLayoutReady: vi.fn((callback: () => void) => {
+				if (options.workspaceReady) callback();
+				else workspaceReadyCallbacks.push(callback);
+			}),
+		},
 		vault: {
 			adapter: { exists: options.exists ?? (async () => false) },
 			getAbstractFileByPath: vi.fn(
@@ -181,6 +191,9 @@ function fakePlugin(
 		dir: options.pluginDir ?? '.test-config/plugins/devradar-local',
 	} as FakePlugin['manifest'];
 	plugin.loadData = loadData;
+	plugin.fireWorkspaceReady = () => {
+		for (const callback of workspaceReadyCallbacks) callback();
+	};
 	plugin.saveData = saveData;
 	plugin.addSettingTab = vi.fn() as FakePlugin['addSettingTab'];
 	plugin.addCommand = vi.fn() as FakePlugin['addCommand'];
@@ -408,6 +421,286 @@ describe('DevRadarPlugin settings lifecycle', () => {
 			kind: 'recovery',
 			diagnostic: { kind: 'read-failure' },
 		});
+	});
+
+	it('starts one startup trigger after settings and workspace readiness', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
+		expect(trigger).not.toHaveBeenCalled();
+
+		plugin.fireWorkspaceReady();
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).toHaveBeenCalledTimes(1);
+		expect(trigger).toHaveBeenCalledWith('startup');
+	});
+
+	it('releases startup notice claims when no notice consumer handles the result', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const generations = {
+			'person-failure': 1,
+			'provider-rate-limit': 2,
+			'provider-incompatibility': 3,
+			'settings-recovery': 4,
+		};
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({
+				kind: 'attempted',
+				status: {
+					observedAt: '2025-01-01T00:00:00.000Z',
+					triggerSequence: 1,
+					trigger: 'startup',
+					result: 'failed',
+					updatedCount: 0,
+					unchangedCount: 0,
+					failedCount: 1,
+					skippedCount: 0,
+					conditions: ['provider-rate-limit'],
+				},
+				noticePreference: 'failures-and-warnings',
+				newConditions: ['provider-rate-limit'],
+				noticeGenerations: generations,
+				noticeClaimId: 7,
+			});
+		const release = vi
+			.spyOn(plugin, 'releaseAutomaticNoticeClaim')
+			.mockResolvedValue(undefined);
+
+		await plugin.onload();
+		plugin.fireWorkspaceReady();
+		await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+
+		expect(trigger).toHaveBeenCalledWith('startup');
+		expect(release).toHaveBeenCalledWith(generations, 7, [
+			'provider-rate-limit',
+		]);
+	});
+
+	it('cancels a pending startup callback when the saved preference is disabled', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		await plugin.saveAutomaticPreferences({ syncOnStartup: false });
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).not.toHaveBeenCalled();
+	});
+
+	it('does not create a delayed startup run when enabled after readiness', async () => {
+		const plugin = fakePlugin(async () => EMPTY);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		plugin.fireWorkspaceReady();
+		await plugin.saveAutomaticPreferences({ syncOnStartup: true });
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).not.toHaveBeenCalled();
+	});
+
+	it('waits for settings recovery before registering startup readiness', async () => {
+		let reads = 0;
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(
+			async () => {
+				reads += 1;
+				if (reads === 1) throw new Error('settings unavailable');
+				return startupEnabled;
+			},
+			async () => undefined,
+			{ workspaceReady: true },
+		);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(0);
+		expect(trigger).not.toHaveBeenCalled();
+
+		await plugin.retrySettingsLoad();
+
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
+		expect(trigger).toHaveBeenCalledTimes(1);
+		expect(trigger).toHaveBeenCalledWith('startup');
+	});
+
+	it('keeps startup pending when settings recover after workspace readiness', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const saveData = vi
+			.fn<(...args: unknown[]) => Promise<void>>()
+			.mockRejectedValueOnce(new Error('write failed'))
+			.mockResolvedValue(undefined);
+		const plugin = fakePlugin(async () => startupEnabled, saveData);
+
+		await plugin.onload();
+		const syncAll = (
+			plugin as unknown as {
+				syncAllApplication: {
+					syncAllWithinMutation: () => Promise<SyncAllResult>;
+				};
+			}
+		).syncAllApplication;
+		const sync = vi.spyOn(syncAll, 'syncAllWithinMutation');
+
+		await plugin.saveActivityFamilies(['push']);
+		expect(plugin.getSettingsState().kind).toBe('recovery');
+
+		plugin.fireWorkspaceReady();
+		expect(sync).not.toHaveBeenCalled();
+
+		await plugin.retrySettingsLoad();
+		await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() =>
+			expect(plugin.getSettingsState()).toMatchObject({
+				kind: 'ready',
+				settings: {
+					automaticSync: {
+						lastAutomaticSync: {
+							trigger: 'startup',
+							result: 'empty',
+						},
+					},
+				},
+			}),
+		);
+	});
+
+	it('keeps startup pending until provider-policy recovery completes', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		let releasePolicyWrite!: () => void;
+		let policyWriteStarted!: () => void;
+		const pendingPolicyWrite = new Promise<void>((resolve) => {
+			releasePolicyWrite = resolve;
+		});
+		const policyWriteStartedPromise = new Promise<void>((resolve) => {
+			policyWriteStarted = resolve;
+		});
+		let writes = 0;
+		const saveData = vi.fn(async () => {
+			writes += 1;
+			if (writes === 1) throw new Error('initial settings write failed');
+			if (writes === 2) {
+				policyWriteStarted();
+				await pendingPolicyWrite;
+				throw new Error('provider policy reconciliation failed');
+			}
+		});
+		const plugin = fakePlugin(async () => startupEnabled, saveData);
+
+		await plugin.onload();
+		const hostState = getObsidianHostCoordination(plugin.app);
+		retainPendingProviderPolicy(hostState, undefined, {
+			rateLimitNotBefore: new Date(Date.now() + 60_000).toISOString(),
+		});
+		const syncAll = (
+			plugin as unknown as {
+				syncAllApplication: {
+					syncAllWithinMutation: () => Promise<SyncAllResult>;
+				};
+			}
+		).syncAllApplication;
+		const sync = vi.spyOn(syncAll, 'syncAllWithinMutation');
+
+		await plugin.saveActivityFamilies(['push']);
+		expect(plugin.getSettingsState().kind).toBe('recovery');
+
+		const retry = plugin.retrySettingsLoad();
+		await policyWriteStartedPromise;
+		plugin.fireWorkspaceReady();
+		expect(sync).not.toHaveBeenCalled();
+
+		releasePolicyWrite();
+		await retry;
+		expect(plugin.getSettingsState().kind).toBe('recovery');
+
+		await plugin.retrySettingsLoad();
+		await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() =>
+			expect(plugin.getSettingsState()).toMatchObject({
+				kind: 'ready',
+				settings: {
+					automaticSync: {
+						lastAutomaticSync: {
+							trigger: 'startup',
+							result: 'empty',
+						},
+					},
+				},
+			}),
+		);
+	});
+
+	it('does not register startup readiness on Mobile', async () => {
+		obsidianPlatform.isMobileApp = true;
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(
+			async () => startupEnabled,
+			async () => undefined,
+			{
+				workspaceReady: true,
+			},
+		);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(0);
+		expect(trigger).not.toHaveBeenCalled();
+	});
+
+	it('cancels startup readiness on unload', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const plugin = fakePlugin(async () => startupEnabled);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
+
+		await plugin.onload();
+		plugin.onunload();
+		plugin.fireWorkspaceReady();
+
+		expect(trigger).not.toHaveBeenCalled();
 	});
 
 	it('does not reset non-resettable recovery states', async () => {
