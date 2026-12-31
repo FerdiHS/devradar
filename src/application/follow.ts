@@ -183,13 +183,15 @@ export class FollowApplication {
 				prepared.value.notePath,
 				personIdentity,
 				associationTransform(personIdentity),
+				() => this.isLifecycleCurrent(),
 			);
 		} catch {
 			if (!this.isLifecycleCurrent())
 				return this.interruptWithPolicy(policy);
 			return this.finishPreAssociationFailure(policy, 'internal');
 		}
-		if (!this.isLifecycleCurrent()) return this.interruptWithPolicy(policy);
+		if (noteResult.kind === 'interrupted' || !this.isLifecycleCurrent())
+			return this.interruptWithPolicy(policy);
 		if (noteResult.kind === 'failed')
 			return this.finishPreAssociationFailure(policy, 'note');
 

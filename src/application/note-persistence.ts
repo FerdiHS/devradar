@@ -40,6 +40,7 @@ export type NoteReadResult =
 	  };
 
 export type NotePreparationResult =
+	| { readonly kind: 'interrupted' }
 	| { readonly kind: 'created' }
 	| { readonly kind: 'initialized' }
 	| { readonly kind: 'reused' }
@@ -63,6 +64,7 @@ export interface NotePersistence {
 		path: string,
 		identity: PersonIdentity,
 		transform: AssociationTransform,
+		isLifecycleCurrent?: () => boolean,
 	): Promise<NotePreparationResult>;
 
 	process<TTransformError>(

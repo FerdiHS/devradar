@@ -62,8 +62,15 @@ export function createObsidianNotePersistence(
 ): NotePersistence {
 	return {
 		read: (path) => read(vault, path),
-		prepareAssociation: (path, identity, transform) =>
-			prepareAssociation(vault, fileManager, path, identity, transform),
+		prepareAssociation: (path, identity, transform, isLifecycleCurrent) =>
+			prepareAssociation(
+				vault,
+				fileManager,
+				path,
+				identity,
+				transform,
+				isLifecycleCurrent,
+			),
 		process: (path, transform) => process(vault, path, transform),
 	};
 }
@@ -95,7 +102,9 @@ async function prepareAssociation(
 	path: string,
 	identity: PersonIdentity,
 	transform: AssociationTransform,
+	isLifecycleCurrent: () => boolean = () => true,
 ): Promise<NotePreparationResult> {
+	if (!isLifecycleCurrent()) return { kind: 'interrupted' };
 	const validated = validatePath(path);
 	if (!validated.ok) return failed<PersonNoteFailure>(validated.error);
 	const target = resolveTarget(vault, validated.path);
@@ -107,7 +116,13 @@ async function prepareAssociation(
 				error: rendered.error,
 			});
 		try {
-			await ensureParentFolders(vault, validated.path);
+			const parentsReady = await ensureParentFolders(
+				vault,
+				validated.path,
+				isLifecycleCurrent,
+			);
+			if (!parentsReady || !isLifecycleCurrent())
+				return { kind: 'interrupted' };
 			await vault.create(validated.path, rendered.value);
 			return { kind: 'created' };
 		} catch {
@@ -124,6 +139,7 @@ async function prepareAssociation(
 	} catch {
 		return failed({ kind: 'process-failure' });
 	}
+	if (!isLifecycleCurrent()) return { kind: 'interrupted' };
 	let initialTransform: ReturnType<AssociationTransform>;
 	try {
 		initialTransform = transform(currentMarkdown);
@@ -171,11 +187,13 @@ async function prepareAssociation(
 		} catch {
 			return failed({ kind: 'process-failure' });
 		}
+		if (!isLifecycleCurrent()) return { kind: 'interrupted' };
 		if (needsProperties)
 			if (!requireApiVersion('1.4.4'))
 				return failed({ kind: 'process-failure' });
 		if (needsProperties)
 			try {
+				if (!isLifecycleCurrent()) return { kind: 'interrupted' };
 				// The runtime guard above protects older declared-compatible versions.
 				await fileManager['processFrontMatter'](
 					target.file,
@@ -206,8 +224,10 @@ async function prepareAssociation(
 					});
 				return failed({ kind: 'process-failure' });
 			}
+		if (!isLifecycleCurrent()) return { kind: 'interrupted' };
 	}
 
+	if (!isLifecycleCurrent()) return { kind: 'interrupted' };
 	let decision: AssociationDecision | undefined;
 	try {
 		if (requireApiVersion('1.1.0')) {
@@ -284,9 +304,11 @@ class FrontmatterError extends Error {
 async function ensureParentFolders(
 	vault: Pick<Vault, 'getAbstractFileByPath' | 'createFolder'>,
 	path: string,
-): Promise<void> {
+	isLifecycleCurrent: () => boolean,
+): Promise<boolean> {
 	const parts = path.split('/');
 	for (let index = 1; index < parts.length; index += 1) {
+		if (!isLifecycleCurrent()) return false;
 		const parent = parts.slice(0, index).join('/');
 		let target: unknown;
 		try {
@@ -304,6 +326,7 @@ async function ensureParentFolders(
 		// The runtime guard above protects older declared-compatible versions.
 		await vault['createFolder'](parent);
 	}
+	return isLifecycleCurrent();
 }
 
 async function process<TTransformError>(

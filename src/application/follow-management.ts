@@ -285,6 +285,7 @@ export class FollowManagementApplication {
 							notePath,
 							identity,
 							associationTransform(identity),
+							() => this.isLifecycleCurrent(),
 						);
 				} catch {
 					return notePathFailed('internal');
@@ -294,10 +295,13 @@ export class FollowManagementApplication {
 					previousPath: selected.notePath,
 					preparedPath: notePath,
 				};
+				if (
+					preparation.kind === 'interrupted' ||
+					!this.isLifecycleCurrent()
+				)
+					return notePathFailed('interrupted', preparedDestination);
 				if (preparation.kind === 'failed')
 					return notePathFailed('note');
-				if (!this.isLifecycleCurrent())
-					return notePathFailed('interrupted', preparedDestination);
 
 				const candidate: DevRadarSettingsV4 = {
 					...state.settings,
