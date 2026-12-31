@@ -4,7 +4,11 @@ import { StartupSyncLifecycle } from '../src/application/startup-sync-lifecycle'
 function makeLifecycle(enabled = true) {
 	const trigger = vi.fn(async () => undefined);
 	const isCurrent = vi.fn(() => true);
-	const lifecycle = new StartupSyncLifecycle({ isCurrent, trigger }, enabled);
+	const isReady = vi.fn(() => true);
+	const lifecycle = new StartupSyncLifecycle(
+		{ isCurrent, isReady, trigger },
+		enabled,
+	);
 	return { lifecycle, trigger, isCurrent };
 }
 
@@ -63,7 +67,7 @@ describe('startup sync lifecycle', () => {
 			throw new Error('startup failed');
 		});
 		const lifecycle = new StartupSyncLifecycle(
-			{ isCurrent: () => true, trigger },
+			{ isCurrent: () => true, isReady: () => true, trigger },
 			true,
 		);
 

@@ -1,5 +1,6 @@
 export type StartupSyncLifecycleDependencies = Readonly<{
 	isCurrent: () => boolean;
+	isReady: () => boolean;
 	trigger: () => Promise<unknown>;
 }>;
 
@@ -7,6 +8,7 @@ export type StartupSyncLifecycleDependencies = Readonly<{
 export class StartupSyncLifecycle {
 	private readinessChecked = false;
 	private invalidated = false;
+	private workspaceReady = false;
 	private enabledWhilePending: boolean;
 
 	constructor(
@@ -19,18 +21,25 @@ export class StartupSyncLifecycle {
 	setEnabled(enabled: boolean): void {
 		if (this.readinessChecked || this.invalidated) return;
 		this.enabledWhilePending = enabled;
+		this.tryStart();
 	}
 
 	onWorkspaceReady(): void {
-		if (this.readinessChecked) return;
-		this.readinessChecked = true;
+		this.workspaceReady = true;
+		this.tryStart();
+	}
+
+	private tryStart(): void {
 		if (
+			this.readinessChecked ||
 			this.invalidated ||
-			!this.enabledWhilePending ||
-			!this.dependencies.isCurrent()
+			!this.workspaceReady ||
+			!this.dependencies.isReady()
 		)
 			return;
 
+		this.readinessChecked = true;
+		if (!this.enabledWhilePending || !this.dependencies.isCurrent()) return;
 		void this.dependencies.trigger().catch(() => undefined);
 	}
 

@@ -551,6 +551,50 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		expect(trigger).toHaveBeenCalledWith('startup');
 	});
 
+	it('keeps startup pending when settings recover after workspace readiness', async () => {
+		const startupEnabled = {
+			...EMPTY,
+			automaticSync: { ...EMPTY.automaticSync, syncOnStartup: true },
+		};
+		const saveData = vi
+			.fn<(...args: unknown[]) => Promise<void>>()
+			.mockRejectedValueOnce(new Error('write failed'))
+			.mockResolvedValue(undefined);
+		const plugin = fakePlugin(async () => startupEnabled, saveData);
+
+		await plugin.onload();
+		const syncAll = (
+			plugin as unknown as {
+				syncAllApplication: {
+					syncAllWithinMutation: () => Promise<SyncAllResult>;
+				};
+			}
+		).syncAllApplication;
+		const sync = vi.spyOn(syncAll, 'syncAllWithinMutation');
+
+		await plugin.saveActivityFamilies(['push']);
+		expect(plugin.getSettingsState().kind).toBe('recovery');
+
+		plugin.fireWorkspaceReady();
+		expect(sync).not.toHaveBeenCalled();
+
+		await plugin.retrySettingsLoad();
+		await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() =>
+			expect(plugin.getSettingsState()).toMatchObject({
+				kind: 'ready',
+				settings: {
+					automaticSync: {
+						lastAutomaticSync: {
+							trigger: 'startup',
+							result: 'empty',
+						},
+					},
+				},
+			}),
+		);
+	});
+
 	it('does not register startup readiness on Mobile', async () => {
 		obsidianPlatform.isMobileApp = true;
 		const startupEnabled = {
