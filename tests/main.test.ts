@@ -15,7 +15,15 @@ const modalState = vi.hoisted(() => ({
 }));
 
 vi.mock('obsidian', () => ({
-	Plugin: class {},
+	Plugin: class {
+		registerDomEvent(
+			target: EventTarget,
+			type: string,
+			listener: EventListener,
+		): void {
+			target.addEventListener(type, listener);
+		}
+	},
 	normalizePath: (path: string) => path,
 	Platform: obsidianPlatform,
 	Notice: obsidianNotice,
@@ -202,12 +210,30 @@ function fakePlugin(
 
 describe('DevRadarPlugin settings lifecycle', () => {
 	beforeEach(() => {
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 		obsidianPlatform.isMobile = false;
 		obsidianPlatform.isMobileApp = false;
 		obsidianNotice.mockReset();
 		modalState.instances.length = 0;
-		vi.stubGlobal('window', { confirm: vi.fn(() => true) });
+		vi.stubGlobal('window', {
+			confirm: vi.fn(() => true),
+			setTimeout: (callback: () => void, delay: number) =>
+				setTimeout(callback, delay),
+			clearTimeout: (handle: number) => clearTimeout(handle),
+		});
+		const visibilityListeners: EventListener[] = [];
+		const documentTarget = {
+			visibilityState: 'visible' as DocumentVisibilityState,
+			addEventListener: (_type: string, listener: EventListener) =>
+				visibilityListeners.push(listener),
+			dispatchEvent: (event: Event) => {
+				for (const listener of visibilityListeners) listener(event);
+				return true;
+			},
+		} as unknown as Document & EventTarget;
+		vi.stubGlobal('document', documentTarget);
+		vi.stubGlobal('activeDocument', documentTarget);
 	});
 
 	it('waits for host-owned work before a new plugin instance becomes ready', async () => {
@@ -434,7 +460,7 @@ describe('DevRadarPlugin settings lifecycle', () => {
 			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
 
 		await plugin.onload();
-		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(2);
 		expect(trigger).not.toHaveBeenCalled();
 
 		plugin.fireWorkspaceReady();
@@ -541,12 +567,12 @@ describe('DevRadarPlugin settings lifecycle', () => {
 			.mockResolvedValue({ kind: 'not-attempted', reason: 'disabled' });
 
 		await plugin.onload();
-		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(0);
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
 		expect(trigger).not.toHaveBeenCalled();
 
 		await plugin.retrySettingsLoad();
 
-		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(2);
 		expect(trigger).toHaveBeenCalledTimes(1);
 		expect(trigger).toHaveBeenCalledWith('startup');
 	});
@@ -682,8 +708,117 @@ describe('DevRadarPlugin settings lifecycle', () => {
 
 		await plugin.onload();
 
-		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(0);
+		expect(plugin.app.workspace.onLayoutReady.mock.calls).toHaveLength(1);
 		expect(trigger).not.toHaveBeenCalled();
+	});
+
+	it('runs periodic sync only after a full visible interval', async () => {
+		vi.useFakeTimers();
+		const periodic = {
+			...EMPTY,
+			automaticSync: {
+				...EMPTY.automaticSync,
+				periodicSyncEnabled: true,
+				periodicSyncIntervalMinutes: 30,
+			},
+		};
+		const plugin = fakePlugin(
+			async () => periodic,
+			async () => undefined,
+			{
+				workspaceReady: true,
+			},
+		);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'busy' } as never);
+
+		await plugin.onload();
+		const visibility = activeDocument as Document & EventTarget;
+		Object.defineProperty(visibility, 'visibilityState', {
+			configurable: true,
+			value: 'hidden',
+		});
+		visibility.dispatchEvent(new Event('visibilitychange'));
+		await vi.advanceTimersByTimeAsync(30 * 60_000);
+		expect(trigger).not.toHaveBeenCalled();
+
+		Object.defineProperty(visibility, 'visibilityState', {
+			configurable: true,
+			value: 'visible',
+		});
+		visibility.dispatchEvent(new Event('visibilitychange'));
+		await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+		expect(trigger).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(trigger).toHaveBeenCalledOnce();
+		expect(trigger).toHaveBeenCalledWith('periodic');
+	});
+
+	it('keeps periodic cadence across unrelated settings writes', async () => {
+		vi.useFakeTimers();
+		const periodic = {
+			...EMPTY,
+			automaticSync: {
+				...EMPTY.automaticSync,
+				periodicSyncEnabled: true,
+				periodicSyncIntervalMinutes: 30,
+			},
+		};
+		const plugin = fakePlugin(
+			async () => periodic,
+			async () => undefined,
+			{
+				workspaceReady: true,
+			},
+		);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'busy' } as never);
+
+		await plugin.onload();
+		await vi.advanceTimersByTimeAsync(20 * 60_000);
+		await plugin.saveActivityFamilies(['push']);
+		await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+		expect(trigger).toHaveBeenCalledOnce();
+		expect(trigger).toHaveBeenCalledWith('periodic');
+	});
+
+	it('pauses periodic sync through settings recovery and resumes fresh', async () => {
+		vi.useFakeTimers();
+		const periodic = {
+			...EMPTY,
+			automaticSync: {
+				...EMPTY.automaticSync,
+				periodicSyncEnabled: true,
+				periodicSyncIntervalMinutes: 30,
+			},
+		};
+		const saveData = vi
+			.fn<(...args: unknown[]) => Promise<void>>()
+			.mockRejectedValueOnce(new Error('write failed'))
+			.mockResolvedValue(undefined);
+		const plugin = fakePlugin(async () => periodic, saveData, {
+			workspaceReady: true,
+		});
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'busy' } as never);
+
+		await plugin.onload();
+		await vi.advanceTimersByTimeAsync(10 * 60_000);
+		await plugin.saveActivityFamilies(['push']);
+		expect(plugin.getSettingsState().kind).toBe('recovery');
+		await vi.advanceTimersByTimeAsync(60 * 60_000);
+		expect(trigger).not.toHaveBeenCalled();
+
+		await plugin.retrySettingsLoad();
+		await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+		expect(trigger).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(trigger).toHaveBeenCalledOnce();
+		expect(trigger).toHaveBeenCalledWith('periodic');
 	});
 
 	it('cancels startup readiness on unload', async () => {

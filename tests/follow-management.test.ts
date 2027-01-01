@@ -407,6 +407,10 @@ describe('FollowManagementApplication.changeTrackingStart', () => {
 				kind: 'acquired' as const,
 				value: await operation(),
 			}),
+			onIdle: (callback: () => void) => {
+				callback();
+				return () => undefined;
+			},
 		};
 		const view = harness(settings(), { guard, now });
 

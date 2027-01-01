@@ -82,7 +82,7 @@ function makeScheduler(trigger = vi.fn(async () => ({ kind: 'skipped' }))) {
 
 describe('periodic sync lifecycle', () => {
 	it('waits a full configured interval after enable and uses each supported interval', () => {
-		for (const minutes of [30, 60, 120, 240]) {
+		for (const minutes of [30, 60, 120, 240] as const) {
 			const scheduler = makeScheduler();
 			scheduler.lifecycle.configure(true, minutes);
 			scheduler.lifecycle.setReady(true);

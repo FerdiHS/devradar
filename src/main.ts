@@ -23,6 +23,7 @@ import {
 } from './adapters/obsidian-host-coordination';
 import { ProviderPolicyRecoveryApplication } from './application/provider-policy-recovery';
 import { StartupSyncLifecycle } from './application/startup-sync-lifecycle';
+import { PeriodicSyncLifecycle } from './application/periodic-sync-lifecycle';
 import {
 	AutomaticSyncCoordinator,
 	type AutomaticSyncOrigin,
@@ -109,7 +110,10 @@ export default class DevRadarPlugin extends Plugin {
 	private syncAllApplication!: SyncAllApplication;
 	private automaticSyncCoordinator!: AutomaticSyncCoordinator;
 	private startupSyncLifecycle?: StartupSyncLifecycle;
+	private periodicSyncLifecycle?: PeriodicSyncLifecycle;
+	private unsubscribeSettingsState?: () => void;
 	private providerPolicyRecoveryCount = 0;
+	private workspaceReady = false;
 	private mutationGuard!: ApplicationMutationGuard;
 	private lifecycle?: LifecycleToken;
 	private syncPending = false;
@@ -238,6 +242,30 @@ export default class DevRadarPlugin extends Plugin {
 			now: () => new Date().toISOString(),
 			isSupportedPlatform: () => !isMobilePlatform(),
 		});
+		this.periodicSyncLifecycle = new PeriodicSyncLifecycle({
+			now: () => performance.now(),
+			setTimer: (callback, delay) => window.setTimeout(callback, delay),
+			clearTimer: (handle) => window.clearTimeout(handle as number),
+			trigger: () => this.runAutomaticTrigger('periodic'),
+			onGuardIdle: (callback) => mutationGuard.onIdle(callback),
+		});
+		this.unsubscribeSettingsState = this.settingsApplication.onStateChange(
+			() => this.refreshAutomaticSyncLifecycles(),
+		);
+		const lifecycleDocument = activeDocument;
+		this.registerDomEvent(lifecycleDocument, 'visibilitychange', () =>
+			this.periodicSyncLifecycle?.setVisible(
+				lifecycleDocument.visibilityState === 'visible',
+			),
+		);
+		this.periodicSyncLifecycle.setVisible(
+			lifecycleDocument.visibilityState === 'visible',
+		);
+		this.app.workspace.onLayoutReady(() => {
+			this.workspaceReady = true;
+			this.refreshAutomaticSyncLifecycles();
+		});
+		this.refreshAutomaticSyncLifecycles();
 		this.addCommand({
 			id: 'sync-one-followed-person',
 			name: 'Sync one followed person',
@@ -253,6 +281,9 @@ export default class DevRadarPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		this.unsubscribeSettingsState?.();
+		this.unsubscribeSettingsState = undefined;
+		this.periodicSyncLifecycle?.invalidate();
 		this.startupSyncLifecycle?.invalidate();
 		this.lifecycle?.invalidate();
 	}
@@ -268,22 +299,48 @@ export default class DevRadarPlugin extends Plugin {
 	async retrySettingsLoad(): Promise<void> {
 		await this.settingsApplication.retrySettingsLoad();
 		await this.reconcileProviderPolicy();
+		this.refreshAutomaticSyncLifecycles();
 		this.registerStartupSyncWhenReady();
 	}
 
 	async resetSettings(): Promise<void> {
 		await this.settingsApplication.resetSettings();
 		await this.reconcileProviderPolicy();
+		this.refreshAutomaticSyncLifecycles();
 		this.registerStartupSyncWhenReady();
 	}
 
 	private async reconcileProviderPolicy(): Promise<void> {
 		this.providerPolicyRecoveryCount += 1;
+		this.refreshAutomaticSyncLifecycles();
 		try {
 			await this.providerPolicyRecoveryApplication.reconcile();
 		} finally {
 			this.providerPolicyRecoveryCount -= 1;
+			this.refreshAutomaticSyncLifecycles();
 		}
+	}
+
+	private refreshAutomaticSyncLifecycles(): void {
+		const lifecycle = this.periodicSyncLifecycle;
+		if (!lifecycle) return;
+		const state = this.settingsApplication.getSettingsState();
+		if (state.kind === 'ready')
+			lifecycle.configure(
+				state.settings.automaticSync.periodicSyncEnabled,
+				state.settings.automaticSync.periodicSyncIntervalMinutes,
+			);
+		lifecycle.setReady(
+			this.workspaceReady &&
+				this.lifecycle?.isCurrent() === true &&
+				!isMobilePlatform() &&
+				state.kind === 'ready' &&
+				!this.settingsApplication.isRecoveryActionPending() &&
+				this.providerPolicyRecoveryCount === 0 &&
+				!hasPendingProviderPolicy(
+					getObsidianHostCoordination(this.app),
+				),
+		);
 	}
 
 	async saveActivityFamilies(
@@ -366,18 +423,7 @@ export default class DevRadarPlugin extends Plugin {
 					!hasPendingProviderPolicy(
 						getObsidianHostCoordination(this.app),
 					),
-				trigger: async () => {
-					const result = await this.triggerAutomaticSync('startup');
-					if (
-						result.kind === 'attempted' &&
-						result.newConditions.length > 0
-					)
-						await this.releaseAutomaticNoticeClaim(
-							result.noticeGenerations,
-							result.noticeClaimId,
-							result.newConditions,
-						);
-				},
+				trigger: () => this.runAutomaticTrigger('startup'),
 			},
 			state.settings.automaticSync.syncOnStartup,
 		);
@@ -385,6 +431,19 @@ export default class DevRadarPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(() =>
 			startupSyncLifecycle.onWorkspaceReady(),
 		);
+	}
+
+	private async runAutomaticTrigger(
+		origin: AutomaticSyncOrigin,
+	): Promise<import('./application/automatic-sync').AutomaticTriggerResult> {
+		const result = await this.triggerAutomaticSync(origin);
+		if (result.kind === 'attempted' && result.newConditions.length > 0)
+			await this.releaseAutomaticNoticeClaim(
+				result.noticeGenerations,
+				result.noticeClaimId,
+				result.newConditions,
+			);
+		return result;
 	}
 
 	async recordAutomaticNoticeShown(
