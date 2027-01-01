@@ -54,7 +54,13 @@ it starts a fresh full interval using that selection.
 Changing the startup option does not reset the periodic timer, and changing
 periodic sync does not create another startup run. Followed-person, activity
 selection, and provider-policy edits do not reset the timer; a later run uses
-the current saved values.
+the current saved values. At execution time, reread the authoritative followed
+people and activity selection.
+
+Pause the periodic timer when the Obsidian document becomes hidden. When it
+becomes visible again, start one full selected interval. This uses document
+visibility as the pause signal; it does not claim a separate operating-system
+suspend event.
 
 While settings are in recovery, periodic work is not ready and no timer time
 accumulates. After recovery succeeds and the saved enabled setting becomes
@@ -78,18 +84,19 @@ still take precedence, and skipped ticks do not retry early.
 
 After an ordinary periodic success or failure, keep the interval cadence from
 the time it became active; do not schedule a retry from the result. A manual
-Sync One or Sync All does not reset the due time. If a periodic tick occurs
-while another operation owns the mutation boundary, skip that tick. If a sync
-lasts across a due tick, discard that elapsed tick and schedule the next full
-interval from when the application is ready again.
+Sync One or Sync All does not reset the due time. If a due callback is processed
+while another operation owns the mutation boundary, record the busy result,
+do not queue a sync, and start one full interval after the shared guard becomes
+idle. If a sync lasts across a due callback, apply this busy rule.
 
 Measure interval passage with a monotonic clock. Persisted status timestamps
 use the canonical UTC millisecond representation from `settings.md`; wall-clock
-changes do not shorten or extend the active interval. On suspend/resume or a
-long-running sync, discard any elapsed timer backlog and schedule the next
-period from the time the plugin is ready to schedule again. Do not run a burst
-of missed ticks or immediately catch up one missed run. Clock changes affect
-displayed timestamps only.
+changes do not shorten or extend the active interval. If the monotonic clock
+pauses during operating-system sleep, continue the remaining interval after
+wake. If monotonic time advances past a due time while the window stays visible,
+run one due periodic trigger after wake, then skip all other elapsed periods to
+the first future interval on the existing cadence. Never replay a backlog or
+create a burst. Clock changes affect displayed timestamps only.
 
 Unload or loss of readiness stops future timer callbacks and prevents new
 provider requests. Check the lifecycle token before every request and retry,
