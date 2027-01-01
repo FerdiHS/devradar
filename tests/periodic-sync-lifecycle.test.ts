@@ -149,25 +149,41 @@ describe('periodic sync lifecycle', () => {
 		expect(scheduler.pending()[0]?.dueAt).toBe(2 * PERIOD + 90_000);
 	});
 
-	it('keeps the anchored cadence when an active periodic run crosses a due slot', async () => {
+	it('records a busy due tick and waits a full interval after the active run', async () => {
 		let resolveTrigger!: (value: { kind: string }) => void;
-		const trigger = vi.fn(
-			() =>
-				new Promise<{ kind: string }>((resolve) => {
-					resolveTrigger = resolve;
-				}),
-		);
+		const trigger = vi
+			.fn(
+				() =>
+					new Promise<{ kind: string }>((resolve) => {
+						resolveTrigger = resolve;
+					}),
+			)
+			.mockImplementationOnce(
+				() =>
+					new Promise<{ kind: string }>((resolve) => {
+						resolveTrigger = resolve;
+					}),
+			)
+			.mockResolvedValueOnce({ kind: 'busy' });
 		const scheduler = makeScheduler(trigger);
 		scheduler.lifecycle.configure(true, 30);
 		scheduler.lifecycle.setReady(true);
 		await scheduler.fireNext();
+		expect(scheduler.pending()[0]?.dueAt).toBe(2 * PERIOD);
+
+		scheduler.setGuardIdle(false);
+		await scheduler.fireNext(2 * PERIOD);
+		expect(trigger).toHaveBeenCalledTimes(2);
+		expect(scheduler.pending()).toHaveLength(0);
 
 		scheduler.setNow(2 * PERIOD + 5 * 60_000);
 		resolveTrigger({ kind: 'attempted' });
 		await Promise.resolve();
 		await Promise.resolve();
+		expect(scheduler.pending()).toHaveLength(0);
 
-		expect(scheduler.pending()[0]?.dueAt).toBe(3 * PERIOD);
+		scheduler.setGuardIdle(true);
+		expect(scheduler.pending()[0]?.dueAt).toBe(3 * PERIOD + 5 * 60_000);
 	});
 
 	it('ignores a stale callback after disable', async () => {

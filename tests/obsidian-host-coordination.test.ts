@@ -63,16 +63,18 @@ describe('Obsidian host coordination', () => {
 		let now = 0;
 		let timerCallback: (() => void) | undefined;
 		let timerDueAt = 0;
-		let scheduledTimers = 0;
+		let activeTimers = 0;
 		const lifecycle = new PeriodicSyncLifecycle({
 			now: () => now,
 			setTimer: (callback, delay) => {
 				timerCallback = callback;
 				timerDueAt = now + delay;
-				scheduledTimers += 1;
+				activeTimers += 1;
 				return callback;
 			},
-			clearTimer: () => undefined,
+			clearTimer: () => {
+				activeTimers -= 1;
+			},
 			trigger: async () => ({ kind: 'busy' }),
 			onGuardIdle: (callback) =>
 				coordination.mutationGuard.onIdle(callback),
@@ -86,6 +88,7 @@ describe('Obsidian host coordination', () => {
 		});
 		const owner = coordination.mutationGuard.run(async () => blocked);
 		now = timerDueAt;
+		activeTimers -= 1;
 		timerCallback?.();
 		await Promise.resolve();
 		await Promise.resolve();
@@ -104,11 +107,11 @@ describe('Obsidian host coordination', () => {
 
 		release();
 		await Promise.all([owner, laterOwnerStarted]);
-		expect(scheduledTimers).toBe(1);
+		expect(activeTimers).toBe(0);
 
 		releaseLaterOwner();
 		await laterOwner;
-		await vi.waitFor(() => expect(scheduledTimers).toBe(2));
+		await vi.waitFor(() => expect(activeTimers).toBe(1));
 		expect(timerDueAt).toBe(now + 30 * 60_000);
 		lifecycle.invalidate();
 	});

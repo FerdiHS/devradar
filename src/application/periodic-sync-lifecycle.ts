@@ -77,6 +77,11 @@ export class PeriodicSyncLifecycle {
 			this.armAt(dueAt);
 			return;
 		}
+		const interval = this.intervalMilliseconds();
+		this.armAt(
+			firstFutureDeadline(dueAt + interval, callbackStartedAt, interval),
+		);
+		const runGeneration = this.generation;
 
 		let result: PeriodicSyncTriggerResult;
 		try {
@@ -84,18 +89,12 @@ export class PeriodicSyncLifecycle {
 		} catch {
 			result = { kind: 'failed' };
 		}
-		if (generation !== this.generation || !this.isActive()) return;
+		if (runGeneration !== this.generation || !this.isActive()) return;
 		if (result.kind === 'not-attempted') return;
 		if (result.kind === 'busy') {
-			this.armAfterGuardIdle(generation);
-			return;
+			this.cancelTimer();
+			this.armAfterGuardIdle(runGeneration);
 		}
-
-		const interval = this.intervalMilliseconds();
-		const completedAt = this.dependencies.now();
-		this.armAt(
-			firstFutureDeadline(dueAt + interval, completedAt, interval),
-		);
 	}
 
 	private armAfterGuardIdle(generation: number): void {

@@ -755,6 +755,79 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		expect(trigger).toHaveBeenCalledWith('periodic');
 	});
 
+	it('records busy when periodic sync crosses its next due interval', async () => {
+		vi.useFakeTimers();
+		const periodic = {
+			...FOLLOWED,
+			automaticSync: {
+				...FOLLOWED.automaticSync,
+				periodicSyncEnabled: true,
+				periodicSyncIntervalMinutes: 30,
+			},
+		};
+		const persisted: unknown[] = [];
+		const plugin = fakePlugin(
+			async () => periodic,
+			async (candidate) => {
+				persisted.push(candidate);
+			},
+			{ workspaceReady: true },
+		);
+		let releaseSync!: () => void;
+		let signalSyncStarted!: () => void;
+		const syncGate = new Promise<void>((resolve) => {
+			releaseSync = resolve;
+		});
+		const syncStarted = new Promise<void>((resolve) => {
+			signalSyncStarted = resolve;
+		});
+		await plugin.onload();
+		const syncAll = (
+			plugin as unknown as {
+				syncAllApplication: {
+					syncAllWithinMutation: () => Promise<SyncAllResult>;
+				};
+			}
+		).syncAllApplication;
+		const sync = vi
+			.spyOn(syncAll, 'syncAllWithinMutation')
+			.mockImplementation(async () => {
+				signalSyncStarted();
+				await syncGate;
+				return { kind: 'empty' };
+			});
+		await vi.advanceTimersByTimeAsync(30 * 60_000);
+		await syncStarted;
+		await vi.advanceTimersByTimeAsync(35 * 60_000);
+		expect(sync).toHaveBeenCalledOnce();
+
+		releaseSync();
+		await vi.waitFor(() => {
+			expect(
+				persisted.some((candidate) => {
+					if (!candidate || typeof candidate !== 'object')
+						return false;
+					const status = (
+						candidate as {
+							automaticSync?: {
+								lastAutomaticSync?: {
+									trigger?: string;
+									result?: string;
+								};
+							};
+						}
+					).automaticSync?.lastAutomaticSync;
+					return (
+						status?.trigger === 'periodic' &&
+						status.result === 'busy'
+					);
+				}),
+			).toBe(true);
+		});
+		expect(sync).toHaveBeenCalledOnce();
+		plugin.onunload();
+	});
+
 	it('keeps periodic cadence across unrelated settings writes', async () => {
 		vi.useFakeTimers();
 		const periodic = {
