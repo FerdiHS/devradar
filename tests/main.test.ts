@@ -802,29 +802,30 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		expect(sync).toHaveBeenCalledOnce();
 
 		releaseSync();
-		await vi.waitFor(() => {
-			expect(
-				persisted.some((candidate) => {
-					if (!candidate || typeof candidate !== 'object')
-						return false;
-					const status = (
-						candidate as {
-							automaticSync?: {
-								lastAutomaticSync?: {
-									trigger?: string;
-									result?: string;
-								};
+		await vi.advanceTimersByTimeAsync(0);
+		expect(
+			persisted.some((candidate) => {
+				if (!candidate || typeof candidate !== 'object') return false;
+				const status = (
+					candidate as {
+						automaticSync?: {
+							lastAutomaticSync?: {
+								trigger?: string;
+								result?: string;
 							};
-						}
-					).automaticSync?.lastAutomaticSync;
-					return (
-						status?.trigger === 'periodic' &&
-						status.result === 'busy'
-					);
-				}),
-			).toBe(true);
-		});
+						};
+					}
+				).automaticSync?.lastAutomaticSync;
+				return (
+					status?.trigger === 'periodic' && status.result === 'busy'
+				);
+			}),
+		).toBe(true);
 		expect(sync).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+		expect(sync).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(sync).toHaveBeenCalledTimes(2);
 		plugin.onunload();
 	});
 
