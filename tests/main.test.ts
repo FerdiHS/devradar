@@ -755,6 +755,33 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		expect(trigger).toHaveBeenCalledWith('periodic');
 	});
 
+	it('does not run periodic sync on Mobile', async () => {
+		vi.useFakeTimers();
+		obsidianPlatform.isMobileApp = true;
+		const periodic = {
+			...EMPTY,
+			automaticSync: {
+				...EMPTY.automaticSync,
+				periodicSyncEnabled: true,
+				periodicSyncIntervalMinutes: 30,
+			},
+		};
+		const plugin = fakePlugin(
+			async () => periodic,
+			async () => undefined,
+			{ workspaceReady: true },
+		);
+		const trigger = vi
+			.spyOn(plugin, 'triggerAutomaticSync')
+			.mockResolvedValue({ kind: 'busy' } as never);
+
+		await plugin.onload();
+		await vi.advanceTimersByTimeAsync(4 * 60 * 60_000);
+
+		expect(trigger).not.toHaveBeenCalled();
+		plugin.onunload();
+	});
+
 	it('records busy when periodic sync crosses its next due interval', async () => {
 		vi.useFakeTimers();
 		const periodic = {
