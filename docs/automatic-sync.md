@@ -94,9 +94,11 @@ use the canonical UTC millisecond representation from `settings.md`; wall-clock
 changes do not shorten or extend the active interval. If the monotonic clock
 pauses during operating-system sleep, continue the remaining interval after
 wake. If monotonic time advances past a due time while the window stays visible,
-run one due periodic trigger after wake, then skip all other elapsed periods to
-the first future interval on the existing cadence. Never replay a backlog or
-create a burst. Clock changes affect displayed timestamps only.
+run one due periodic trigger after wake, discard elapsed periods, then wait one
+full interval before the next trigger. This also prevents a delayed callback
+near the next cadence boundary from causing two runs close together. Never
+replay a backlog or create a burst. Clock changes affect displayed timestamps
+only.
 
 Unload or loss of readiness stops future timer callbacks and prevents new
 provider requests. Check the lifecycle token before every request and retry,

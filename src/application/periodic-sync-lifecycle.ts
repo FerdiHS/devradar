@@ -78,9 +78,7 @@ export class PeriodicSyncLifecycle {
 			return;
 		}
 		const interval = this.intervalMilliseconds();
-		this.armAt(
-			firstFutureDeadline(dueAt + interval, callbackStartedAt, interval),
-		);
+		this.armAt(callbackStartedAt + interval);
 		const runGeneration = this.generation;
 
 		let result: PeriodicSyncTriggerResult;
@@ -128,15 +126,4 @@ export class PeriodicSyncLifecycle {
 		this.dependencies.clearTimer(this.timer);
 		this.timer = undefined;
 	}
-}
-
-function firstFutureDeadline(
-	candidate: number,
-	now: number,
-	interval: number,
-): number {
-	if (candidate > now) return candidate;
-	return (
-		candidate + (Math.floor((now - candidate) / interval) + 1) * interval
-	);
 }

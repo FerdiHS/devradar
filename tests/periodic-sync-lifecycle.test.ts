@@ -123,7 +123,7 @@ describe('periodic sync lifecycle', () => {
 		expect(scheduler.pending()[0]?.dueAt).toBe(PERIOD);
 	});
 
-	it('runs once for an overdue callback and skips all elapsed periods to the next anchored slot', async () => {
+	it('runs once for an overdue callback and waits a full interval afterward', async () => {
 		const trigger = vi.fn(async () => ({ kind: 'attempted' }));
 		const scheduler = makeScheduler(trigger);
 		scheduler.lifecycle.configure(true, 30);
@@ -132,6 +132,19 @@ describe('periodic sync lifecycle', () => {
 
 		expect(trigger).toHaveBeenCalledTimes(1);
 		expect(scheduler.pending()[0]?.dueAt).toBe(4 * PERIOD);
+	});
+
+	it('waits a full interval after a callback delayed to just before the next slot', async () => {
+		const trigger = vi.fn(async () => ({ kind: 'attempted' }));
+		const scheduler = makeScheduler(trigger);
+		scheduler.lifecycle.configure(true, 30);
+		scheduler.lifecycle.setReady(true);
+		const resumedAt = 2 * PERIOD - 1;
+
+		await scheduler.fireNext(resumedAt);
+
+		expect(trigger).toHaveBeenCalledOnce();
+		expect(scheduler.pending()[0]?.dueAt).toBe(resumedAt + PERIOD);
 	});
 
 	it('waits until the guard is idle after a busy trigger before starting a full interval', async () => {
