@@ -33,7 +33,10 @@ export function getObsidianHostCoordination(
 ): ObsidianHostCoordination {
 	const hostRecord = host as Record<PropertyKey, unknown>;
 	const existing = hostRecord[HOST_COORDINATION_KEY];
-	if (isHostCoordination(existing)) return existing;
+	if (isHostCoordination(existing)) {
+		ensureGuardIdleSubscription(existing.mutationGuard);
+		return existing;
+	}
 	if (existing !== undefined)
 		throw new Error('DevRadar host coordination state is invalid');
 
@@ -48,6 +51,31 @@ export function getObsidianHostCoordination(
 		writable: false,
 	});
 	return coordination;
+}
+
+function ensureGuardIdleSubscription(guard: ApplicationMutationGuard): void {
+	const compatible = guard as unknown as {
+		run: ApplicationMutationGuard['run'];
+		onIdle?: ApplicationMutationGuard['onIdle'];
+	};
+	if (typeof compatible.onIdle === 'function') return;
+	compatible.onIdle = (callback) => {
+		let subscribed = true;
+		void compatible
+			.run(async () => {
+				if (!subscribed) return;
+				subscribed = false;
+				try {
+					callback();
+				} catch {
+					// The compatibility barrier must not reject the host mutation tail.
+				}
+			})
+			.catch(() => undefined);
+		return () => {
+			subscribed = false;
+		};
+	};
 }
 
 export function beginHostLifecycle(
