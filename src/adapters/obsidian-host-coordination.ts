@@ -60,36 +60,63 @@ function ensureGuardIdleSubscription(guard: ApplicationMutationGuard): void {
 		onIdle?: ApplicationMutationGuard['onIdle'];
 	};
 	if (typeof compatible.onIdle === 'function') return;
-	compatible.onIdle = (callback) => {
-		let subscribed = true;
-		const checkAfterBarrier = (): void => {
-			if (!subscribed) return;
-			void compatible
-				.run(async () => undefined)
-				.then(() => {
-					if (!subscribed) return;
-					void compatible
-						.tryRun(async () => {
-							if (!subscribed) return;
-							subscribed = false;
-							try {
-								callback();
-							} catch {
-								// Observers cannot reject the host mutation tail.
-							}
-						})
-						.then((result) => {
-							if (result.kind === 'busy') checkAfterBarrier();
-						})
-						.catch(() => undefined);
-				})
-				.catch(() => undefined);
-		};
-		checkAfterBarrier();
-		return () => {
-			subscribed = false;
-		};
+	const originalRun = compatible.run.bind(guard);
+	const originalTryRun = compatible.tryRun.bind(guard);
+	let pendingOwners = 0;
+	let priorQueueDrained = false;
+	const idleListeners = new Set<() => void>();
+	const notifyIdle = (): void => {
+		if (!priorQueueDrained || pendingOwners !== 0) return;
+		for (const listener of [...idleListeners]) {
+			if (pendingOwners !== 0) break;
+			idleListeners.delete(listener);
+			try {
+				listener();
+			} catch {
+				// Observers cannot interfere with the retained host guard.
+			}
+		}
 	};
+	const releaseOwner = (): void => {
+		pendingOwners -= 1;
+		notifyIdle();
+	};
+	compatible.run = <T>(operation: () => Promise<T>): Promise<T> => {
+		pendingOwners += 1;
+		return originalRun(operation).finally(releaseOwner);
+	};
+	compatible.tryRun = async <T>(operation: () => Promise<T>) => {
+		pendingOwners += 1;
+		try {
+			return await originalTryRun(operation);
+		} finally {
+			releaseOwner();
+		}
+	};
+	compatible.onIdle = (callback) => {
+		if (priorQueueDrained && pendingOwners === 0) {
+			try {
+				callback();
+			} catch {
+				// Observers cannot interfere with the retained host guard.
+			}
+			return () => undefined;
+		}
+		idleListeners.add(callback);
+		return () => idleListeners.delete(callback);
+	};
+	// Existing owners predate the tracking wrappers. This barrier drains them
+	// before the first legacy idle notification can fire.
+	void originalRun(async () => undefined).then(
+		() => {
+			priorQueueDrained = true;
+			notifyIdle();
+		},
+		() => {
+			priorQueueDrained = true;
+			notifyIdle();
+		},
+	);
 }
 
 export function beginHostLifecycle(
