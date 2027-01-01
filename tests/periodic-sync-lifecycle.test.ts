@@ -149,7 +149,7 @@ describe('periodic sync lifecycle', () => {
 		expect(scheduler.pending()[0]?.dueAt).toBe(2 * PERIOD + 90_000);
 	});
 
-	it('starts a full interval after an active periodic run crosses the next due slot', async () => {
+	it('keeps the anchored cadence when an active periodic run crosses a due slot', async () => {
 		let resolveTrigger!: (value: { kind: string }) => void;
 		const trigger = vi.fn(
 			() =>
@@ -162,12 +162,12 @@ describe('periodic sync lifecycle', () => {
 		scheduler.lifecycle.setReady(true);
 		await scheduler.fireNext();
 
-		scheduler.setNow(2 * PERIOD + 1);
+		scheduler.setNow(2 * PERIOD + 5 * 60_000);
 		resolveTrigger({ kind: 'attempted' });
 		await Promise.resolve();
 		await Promise.resolve();
 
-		expect(scheduler.pending()[0]?.dueAt).toBe(3 * PERIOD + 1);
+		expect(scheduler.pending()[0]?.dueAt).toBe(3 * PERIOD);
 	});
 
 	it('ignores a stale callback after disable', async () => {

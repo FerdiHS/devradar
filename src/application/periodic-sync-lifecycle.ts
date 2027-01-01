@@ -92,14 +92,9 @@ export class PeriodicSyncLifecycle {
 		}
 
 		const interval = this.intervalMilliseconds();
-		const nextDueAt = firstFutureDeadline(
-			dueAt + interval,
-			callbackStartedAt,
-			interval,
-		);
 		const completedAt = this.dependencies.now();
 		this.armAt(
-			completedAt >= nextDueAt ? completedAt + interval : nextDueAt,
+			firstFutureDeadline(dueAt + interval, completedAt, interval),
 		);
 	}
 
