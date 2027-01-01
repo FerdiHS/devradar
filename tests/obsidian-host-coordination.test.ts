@@ -63,11 +63,13 @@ describe('Obsidian host coordination', () => {
 		let now = 0;
 		let timerCallback: (() => void) | undefined;
 		let timerDueAt = 0;
+		let scheduledTimers = 0;
 		const lifecycle = new PeriodicSyncLifecycle({
 			now: () => now,
 			setTimer: (callback, delay) => {
 				timerCallback = callback;
 				timerDueAt = now + delay;
+				scheduledTimers += 1;
 				return callback;
 			},
 			clearTimer: () => undefined,
@@ -87,14 +89,64 @@ describe('Obsidian host coordination', () => {
 		timerCallback?.();
 		await Promise.resolve();
 		await Promise.resolve();
-		expect(timerDueAt).toBe(30 * 60_000);
+		let releaseLaterOwner!: () => void;
+		let signalLaterOwnerStarted!: () => void;
+		const laterOwnerGate = new Promise<void>((resolve) => {
+			releaseLaterOwner = resolve;
+		});
+		const laterOwnerStarted = new Promise<void>((resolve) => {
+			signalLaterOwnerStarted = resolve;
+		});
+		const laterOwner = coordination.mutationGuard.run(async () => {
+			signalLaterOwnerStarted();
+			await laterOwnerGate;
+		});
 
 		release();
-		await owner;
-		await Promise.resolve();
-		await Promise.resolve();
+		await Promise.all([owner, laterOwnerStarted]);
+		expect(scheduledTimers).toBe(1);
+
+		releaseLaterOwner();
+		await laterOwner;
+		await vi.waitFor(() => expect(scheduledTimers).toBe(2));
 		expect(timerDueAt).toBe(now + 30 * 60_000);
 		lifecycle.invalidate();
+	});
+
+	it('cancels an idle callback queued on a legacy host guard', async () => {
+		const currentGuard = createApplicationMutationGuard();
+		const host = {};
+		Object.defineProperty(
+			host,
+			Symbol.for('ferdihs.devradar.host-coordination.v1'),
+			{
+				value: {
+					mutationGuard: {
+						run: <T>(operation: () => Promise<T>) =>
+							currentGuard.run(operation),
+						tryRun: <T>(operation: () => Promise<T>) =>
+							currentGuard.tryRun(operation),
+					},
+					nextLifecycleId: 0,
+				},
+			},
+		);
+		const coordination = getObsidianHostCoordination(host);
+		let release!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const owner = coordination.mutationGuard.run(async () => blocked);
+		const callback = vi.fn();
+		const unsubscribe = coordination.mutationGuard.onIdle(callback);
+		unsubscribe();
+		release();
+		await owner;
+		await vi.waitFor(async () => {
+			const result = await currentGuard.tryRun(async () => undefined);
+			expect(result.kind).toBe('acquired');
+		});
+		expect(callback).not.toHaveBeenCalled();
 	});
 
 	it('keeps independent hosts isolated', async () => {

@@ -56,22 +56,36 @@ export function getObsidianHostCoordination(
 function ensureGuardIdleSubscription(guard: ApplicationMutationGuard): void {
 	const compatible = guard as unknown as {
 		run: ApplicationMutationGuard['run'];
+		tryRun: ApplicationMutationGuard['tryRun'];
 		onIdle?: ApplicationMutationGuard['onIdle'];
 	};
 	if (typeof compatible.onIdle === 'function') return;
 	compatible.onIdle = (callback) => {
 		let subscribed = true;
-		void compatible
-			.run(async () => {
-				if (!subscribed) return;
-				subscribed = false;
-				try {
-					callback();
-				} catch {
-					// The compatibility barrier must not reject the host mutation tail.
-				}
-			})
-			.catch(() => undefined);
+		const checkAfterBarrier = (): void => {
+			if (!subscribed) return;
+			void compatible
+				.run(async () => undefined)
+				.then(() => {
+					if (!subscribed) return;
+					void compatible
+						.tryRun(async () => {
+							if (!subscribed) return;
+							subscribed = false;
+							try {
+								callback();
+							} catch {
+								// Observers cannot reject the host mutation tail.
+							}
+						})
+						.then((result) => {
+							if (result.kind === 'busy') checkAfterBarrier();
+						})
+						.catch(() => undefined);
+				})
+				.catch(() => undefined);
+		};
+		checkAfterBarrier();
 		return () => {
 			subscribed = false;
 		};
