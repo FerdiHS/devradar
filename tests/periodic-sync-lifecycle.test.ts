@@ -92,7 +92,7 @@ describe('periodic sync lifecycle', () => {
 		}
 	});
 
-	it('restarts a full interval on committed replacement, disable/re-enable, and visibility recovery', () => {
+	it('restarts a full interval on committed replacement and disable/re-enable', () => {
 		const scheduler = makeScheduler();
 		scheduler.lifecycle.configure(true, 30);
 		scheduler.lifecycle.setReady(true);
@@ -104,12 +104,6 @@ describe('periodic sync lifecycle', () => {
 		expect(scheduler.pending()).toHaveLength(0);
 		scheduler.lifecycle.configure(true, 60);
 		expect(scheduler.pending()[0]?.dueAt).toBe(65 * 60_000);
-
-		scheduler.lifecycle.setVisible(false);
-		expect(scheduler.pending()).toHaveLength(0);
-		scheduler.setNow(10 * 60_000);
-		scheduler.lifecycle.setVisible(true);
-		expect(scheduler.pending()[0]?.dueAt).toBe(70 * 60_000);
 	});
 
 	it('rearms the remaining monotonic delay when a callback fires before its deadline', async () => {

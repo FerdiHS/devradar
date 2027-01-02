@@ -252,15 +252,6 @@ export default class DevRadarPlugin extends Plugin {
 		this.unsubscribeSettingsState = this.settingsApplication.onStateChange(
 			() => this.refreshAutomaticSyncLifecycles(),
 		);
-		const lifecycleDocument = activeDocument;
-		this.registerDomEvent(lifecycleDocument, 'visibilitychange', () =>
-			this.periodicSyncLifecycle?.setVisible(
-				lifecycleDocument.visibilityState === 'visible',
-			),
-		);
-		this.periodicSyncLifecycle.setVisible(
-			lifecycleDocument.visibilityState === 'visible',
-		);
 		this.app.workspace.onLayoutReady(() => {
 			this.workspaceReady = true;
 			this.refreshAutomaticSyncLifecycles();

@@ -712,7 +712,7 @@ describe('DevRadarPlugin settings lifecycle', () => {
 		expect(trigger).not.toHaveBeenCalled();
 	});
 
-	it('runs periodic sync only after a full visible interval', async () => {
+	it('keeps periodic sync and its cadence while the window is hidden and restored', async () => {
 		vi.useFakeTimers();
 		const periodic = {
 			...EMPTY,
@@ -735,24 +735,27 @@ describe('DevRadarPlugin settings lifecycle', () => {
 
 		await plugin.onload();
 		const visibility = activeDocument as Document & EventTarget;
+		await vi.advanceTimersByTimeAsync(15 * 60_000);
 		Object.defineProperty(visibility, 'visibilityState', {
 			configurable: true,
 			value: 'hidden',
 		});
 		visibility.dispatchEvent(new Event('visibilitychange'));
-		await vi.advanceTimersByTimeAsync(30 * 60_000);
-		expect(trigger).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(15 * 60_000);
+		expect(trigger).toHaveBeenCalledOnce();
 
+		await vi.advanceTimersByTimeAsync(15 * 60_000);
 		Object.defineProperty(visibility, 'visibilityState', {
 			configurable: true,
 			value: 'visible',
 		});
 		visibility.dispatchEvent(new Event('visibilitychange'));
-		await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
-		expect(trigger).not.toHaveBeenCalled();
-		await vi.advanceTimersByTimeAsync(1);
+		await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
 		expect(trigger).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(trigger).toHaveBeenCalledTimes(2);
 		expect(trigger).toHaveBeenCalledWith('periodic');
+		plugin.onunload();
 	});
 
 	it('does not run periodic sync on Mobile', async () => {

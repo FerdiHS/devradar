@@ -10,12 +10,11 @@ export type PeriodicSyncLifecycleDependencies = Readonly<{
 
 const MILLISECONDS_PER_MINUTE = 60_000;
 
-/** Owns the one periodic timer for the current ready, visible plugin lifecycle. */
+/** Owns the one periodic timer for the current ready plugin lifecycle. */
 export class PeriodicSyncLifecycle {
 	private enabled = false;
 	private intervalMinutes = 60;
 	private ready = false;
-	private visible = true;
 	private invalidated = false;
 	private generation = 0;
 	private timer?: unknown;
@@ -39,12 +38,6 @@ export class PeriodicSyncLifecycle {
 	setReady(ready: boolean): void {
 		if (this.ready === ready) return;
 		this.ready = ready;
-		this.restartIfActive();
-	}
-
-	setVisible(visible: boolean): void {
-		if (this.visible === visible) return;
-		this.visible = visible;
 		this.restartIfActive();
 	}
 
@@ -107,7 +100,7 @@ export class PeriodicSyncLifecycle {
 	}
 
 	private isActive(): boolean {
-		return !this.invalidated && this.enabled && this.ready && this.visible;
+		return !this.invalidated && this.enabled && this.ready;
 	}
 
 	private intervalMilliseconds(): number {

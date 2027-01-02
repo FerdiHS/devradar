@@ -462,9 +462,7 @@ describe('DevRadarSettingTab declarative settings UI', () => {
 			);
 		expect(
 			rows.find((row) => row.name === 'Periodic Sync All')?.desc,
-		).toContain(
-			'Hiding the window pauses periodic sync; showing it starts a fresh interval.',
-		);
+		).toContain('including when its window is minimized or hidden.');
 
 		const startup = allElements(
 			renderedDefinition(view.tab, 'Sync on startup', rows),

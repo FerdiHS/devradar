@@ -13,9 +13,9 @@ Automated synchronization has two independent Desktop-only options:
 - **Sync on startup** runs Sync All at most once after the plugin becomes ready
   during each plugin lifecycle.
 - **Periodic Sync All** runs at one selected interval while the plugin remains
-  ready and the Obsidian document is visible. Hiding the window pauses it;
-  showing it starts a fresh interval. Choices are 30 minutes, 1 hour, 2 hours,
-  or 4 hours. The interval is one hour when enabled for the first time.
+  ready and Obsidian Desktop is open, including while its window is minimized
+  or hidden. Choices are 30 minutes, 1 hour, 2 hours, or 4 hours. The interval
+  is one hour when enabled for the first time.
 
 Both options are disabled for new and migrated settings. They use the current
 followed people, tracking starts, note paths, and global activity-family
@@ -58,10 +58,9 @@ selection, and provider-policy edits do not reset the timer; a later run uses
 the current saved values. At execution time, reread the authoritative followed
 people and activity selection.
 
-Pause the periodic timer when the Obsidian document becomes hidden. When it
-becomes visible again, start one full selected interval. This uses document
-visibility as the pause signal; it does not claim a separate operating-system
-suspend event.
+Document visibility does not pause or reset the periodic timer. Periodic sync
+continues while Obsidian Desktop is open, including when its window is
+minimized or hidden.
 
 While settings are in recovery, periodic work is not ready and no timer time
 accumulates. After recovery succeeds and the saved enabled setting becomes
@@ -94,12 +93,11 @@ Measure interval passage with a monotonic clock. Persisted status timestamps
 use the canonical UTC millisecond representation from `settings.md`; wall-clock
 changes do not shorten or extend the active interval. If the monotonic clock
 pauses during operating-system sleep, continue the remaining interval after
-wake. If monotonic time advances past a due time while the window stays visible,
-run one due periodic trigger after wake, discard elapsed periods, then wait one
-full interval before the next trigger. This also prevents a delayed callback
-near the next cadence boundary from causing two runs close together. Never
-replay a backlog or create a burst. Clock changes affect displayed timestamps
-only.
+wake. If monotonic time advances past a due time during sleep, run one eligible
+periodic trigger after wake, discard elapsed periods, then wait one full
+interval before the next trigger. This also prevents a delayed callback near
+the next cadence boundary from causing two runs close together. Never replay a
+backlog or create a burst. Clock changes affect displayed timestamps only.
 
 Unload or loss of readiness stops future timer callbacks and prevents new
 provider requests. Check the lifecycle token before every request and retry,
