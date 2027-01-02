@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0](https://github.com/FerdiHS/devradar/compare/0.4.0...0.5.0) (2027-01-02)
+
+
+### Features
+
+* **settings:** add opt-in automated synchronization preferences ([#191](https://github.com/FerdiHS/devradar/issues/191)) ([06474c3](https://github.com/FerdiHS/devradar/commit/06474c323a2c581b37e43908a85d7314cb31031e))
+* **sync:** add periodic synchronization ([#198](https://github.com/FerdiHS/devradar/issues/198)) ([9ccc5d3](https://github.com/FerdiHS/devradar/commit/9ccc5d344a9f6f8c91d277aa425d44806ec7fe52))
+* **sync:** add startup synchronization ([#195](https://github.com/FerdiHS/devradar/issues/195)) ([df46dc9](https://github.com/FerdiHS/devradar/commit/df46dc92c268a7b8f3ee749e073b8bc5ca4f834d))
+
+
+### Bug Fixes
+
+* **sync:** preserve automatic sync status and notices ([#194](https://github.com/FerdiHS/devradar/issues/194)) ([cdaab76](https://github.com/FerdiHS/devradar/commit/cdaab762fd7c8b6957fa51e70ee28adc19fce2d9))
+
 ## [0.4.0](https://github.com/FerdiHS/devradar/compare/0.3.0...0.4.0) (2026-12-25)
 
 
