@@ -33,7 +33,10 @@ export function getObsidianHostCoordination(
 ): ObsidianHostCoordination {
 	const hostRecord = host as Record<PropertyKey, unknown>;
 	const existing = hostRecord[HOST_COORDINATION_KEY];
-	if (isHostCoordination(existing)) return existing;
+	if (isHostCoordination(existing)) {
+		ensureGuardIdleSubscription(existing.mutationGuard);
+		return existing;
+	}
 	if (existing !== undefined)
 		throw new Error('DevRadar host coordination state is invalid');
 
@@ -48,6 +51,72 @@ export function getObsidianHostCoordination(
 		writable: false,
 	});
 	return coordination;
+}
+
+function ensureGuardIdleSubscription(guard: ApplicationMutationGuard): void {
+	const compatible = guard as unknown as {
+		run: ApplicationMutationGuard['run'];
+		tryRun: ApplicationMutationGuard['tryRun'];
+		onIdle?: ApplicationMutationGuard['onIdle'];
+	};
+	if (typeof compatible.onIdle === 'function') return;
+	const originalRun = compatible.run.bind(guard);
+	const originalTryRun = compatible.tryRun.bind(guard);
+	let pendingOwners = 0;
+	let priorQueueDrained = false;
+	const idleListeners = new Set<() => void>();
+	const notifyIdle = (): void => {
+		if (!priorQueueDrained || pendingOwners !== 0) return;
+		for (const listener of [...idleListeners]) {
+			if (pendingOwners !== 0) break;
+			idleListeners.delete(listener);
+			try {
+				listener();
+			} catch {
+				// Observers cannot interfere with the retained host guard.
+			}
+		}
+	};
+	const releaseOwner = (): void => {
+		pendingOwners -= 1;
+		notifyIdle();
+	};
+	compatible.run = <T>(operation: () => Promise<T>): Promise<T> => {
+		pendingOwners += 1;
+		return originalRun(operation).finally(releaseOwner);
+	};
+	compatible.tryRun = async <T>(operation: () => Promise<T>) => {
+		pendingOwners += 1;
+		try {
+			return await originalTryRun(operation);
+		} finally {
+			releaseOwner();
+		}
+	};
+	compatible.onIdle = (callback) => {
+		if (priorQueueDrained && pendingOwners === 0) {
+			try {
+				callback();
+			} catch {
+				// Observers cannot interfere with the retained host guard.
+			}
+			return () => undefined;
+		}
+		idleListeners.add(callback);
+		return () => idleListeners.delete(callback);
+	};
+	// Existing owners predate the tracking wrappers. This barrier drains them
+	// before the first legacy idle notification can fire.
+	void originalRun(async () => undefined).then(
+		() => {
+			priorQueueDrained = true;
+			notifyIdle();
+		},
+		() => {
+			priorQueueDrained = true;
+			notifyIdle();
+		},
+	);
 }
 
 export function beginHostLifecycle(

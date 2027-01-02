@@ -172,6 +172,10 @@ const dependencies = (
 			kind: 'acquired',
 			value: await operation(),
 		}),
+		onIdle: (callback: () => void) => {
+			callback();
+			return () => undefined;
+		},
 	};
 	const deps: SyncOneDependencies = {
 		settings: settingsAuthority,
@@ -1385,6 +1389,10 @@ describe('Sync One application', () => {
 				kind: 'acquired',
 				value: await operation(),
 			}),
+			onIdle: (callback: () => void) => {
+				callback();
+				return () => undefined;
+			},
 		};
 		const settingsAuthority = new SettingsApplication(
 			persistence,

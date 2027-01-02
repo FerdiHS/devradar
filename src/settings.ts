@@ -214,7 +214,7 @@ export class DevRadarSettingTab extends PluginSettingTab {
 			},
 			{
 				name: 'Periodic Sync All',
-				desc: 'Run Sync All on a repeating interval while Obsidian Desktop is open.',
+				desc: 'Run Sync All at the selected interval while Obsidian Desktop is open, including when its window is minimized or hidden.',
 				render: (setting) =>
 					this.renderAutomaticToggle(
 						setting.controlEl,
@@ -637,6 +637,9 @@ export class DevRadarSettingTab extends PluginSettingTab {
 	private renderAutomaticSyncExplanation(containerEl: HTMLElement): void {
 		containerEl.createEl('p', {
 			text: 'Automated sync is opt-in and runs only in Obsidian Desktop while it is open. It is not real-time; GitHub activity can be recent, limited, or delayed, and rate limits and polling limits still apply.',
+		});
+		containerEl.createEl('p', {
+			text: 'Periodic Sync All continues while Obsidian Desktop is open, including when its window is minimized or hidden. Sync on startup is independent.',
 		});
 		containerEl.createEl('p', {
 			text: 'On Obsidian Mobile, automatic sync settings cannot be enabled.',

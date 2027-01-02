@@ -1058,6 +1058,10 @@ describe('Sync All application', () => {
 				guardCalls += 1;
 				return { kind: 'acquired', value: await operation() };
 			},
+			onIdle: (callback: () => void) => {
+				callback();
+				return () => undefined;
+			},
 		};
 		const application = new SyncAllApplication({
 			settings: { getSettingsState },

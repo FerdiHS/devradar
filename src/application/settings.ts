@@ -71,6 +71,7 @@ export type SettingsApplicationHost = {
 };
 
 export type SettingsAuthority = SettingsApplicationHost & {
+	onStateChange(listener: (state: SettingsRuntimeState) => void): () => void;
 	getAutomaticNoticeGenerations(): AutomaticNoticeGenerations;
 	saveCandidate(candidate: DevRadarSettingsV4): Promise<SettingsSaveResult>;
 	saveCandidateWithinMutation(
@@ -146,6 +147,9 @@ export class SettingsApplication implements SettingsAuthority {
 		kind: 'recovery',
 		diagnostic: { kind: 'unsupported-platform' },
 	};
+	private settingsStateListeners = new Set<
+		(state: SettingsRuntimeState) => void
+	>();
 	private recoveryAction?: Promise<void>;
 	private pendingAutomaticNoticeClaims = new Map<
 		AutomaticSyncCondition,
@@ -177,6 +181,22 @@ export class SettingsApplication implements SettingsAuthority {
 
 	getSettingsState(): SettingsRuntimeState {
 		return this.settingsState;
+	}
+
+	onStateChange(listener: (state: SettingsRuntimeState) => void): () => void {
+		this.settingsStateListeners.add(listener);
+		return () => this.settingsStateListeners.delete(listener);
+	}
+
+	private setSettingsState(state: SettingsRuntimeState): void {
+		this.settingsState = state;
+		for (const listener of this.settingsStateListeners) {
+			try {
+				listener(state);
+			} catch {
+				// State observers must not change the outcome of a settings operation.
+			}
+		}
 	}
 
 	getAutomaticNoticeGenerations(): AutomaticNoticeGenerations {
@@ -261,16 +281,16 @@ export class SettingsApplication implements SettingsAuthority {
 							),
 						);
 				}
-				this.settingsState = { kind: 'ready', settings };
+				this.setSettingsState({ kind: 'ready', settings });
 				return settings === result.settings
 					? result
 					: { kind: 'saved', settings };
 			}
-			this.settingsState = toRuntimeStateFromSave(result);
+			this.setSettingsState(toRuntimeStateFromSave(result));
 			return result;
 		} catch {
 			const result: SettingsSaveResult = { kind: 'internal-failure' };
-			this.settingsState = toRuntimeStateFromSave(result);
+			this.setSettingsState(toRuntimeStateFromSave(result));
 			return result;
 		}
 	}
@@ -482,7 +502,7 @@ export class SettingsApplication implements SettingsAuthority {
 			status.triggerSequence
 		)
 			return;
-		this.settingsState = {
+		this.setSettingsState({
 			kind: 'ready',
 			settings: {
 				...this.settingsState.settings,
@@ -491,7 +511,7 @@ export class SettingsApplication implements SettingsAuthority {
 					lastAutomaticSync: status,
 				},
 			},
-		};
+		});
 	}
 
 	isRecoveryActionPending(): boolean {
@@ -519,7 +539,7 @@ export class SettingsApplication implements SettingsAuthority {
 		await this.runRecoveryAction(() =>
 			this.mutationGuard.run(async () => {
 				const result = await persistence.save(createEmptySettingsV4());
-				this.settingsState = toRuntimeStateFromSave(result);
+				this.setSettingsState(toRuntimeStateFromSave(result));
 			}),
 		);
 	}
@@ -541,20 +561,20 @@ export class SettingsApplication implements SettingsAuthority {
 		try {
 			const result = await persistence.load();
 			if (result.kind !== 'loaded') {
-				this.settingsState = toRuntimeState(result);
+				this.setSettingsState(toRuntimeState(result));
 				return;
 			}
 			if (!result.needsMigration) {
-				this.settingsState = toRuntimeState(result);
+				this.setSettingsState(toRuntimeState(result));
 				return;
 			}
 			const migrated = await persistence.save(result.settings);
-			this.settingsState = toRuntimeStateFromSave(migrated);
+			this.setSettingsState(toRuntimeStateFromSave(migrated));
 		} catch {
-			this.settingsState = {
+			this.setSettingsState({
 				kind: 'recovery',
 				diagnostic: { kind: 'internal-failure' },
-			};
+			});
 		}
 	}
 

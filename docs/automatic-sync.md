@@ -13,8 +13,9 @@ Automated synchronization has two independent Desktop-only options:
 - **Sync on startup** runs Sync All at most once after the plugin becomes ready
   during each plugin lifecycle.
 - **Periodic Sync All** runs at one selected interval while the plugin remains
-  ready. Choices are 30 minutes, 1 hour, 2 hours, or 4 hours. The interval is
-  one hour when enabled for the first time.
+  ready and Obsidian Desktop is open, including while its window is minimized
+  or hidden. Choices are 30 minutes, 1 hour, 2 hours, or 4 hours. The interval
+  is one hour when enabled for the first time.
 
 Both options are disabled for new and migrated settings. They use the current
 followed people, tracking starts, note paths, and global activity-family
@@ -54,7 +55,12 @@ it starts a fresh full interval using that selection.
 Changing the startup option does not reset the periodic timer, and changing
 periodic sync does not create another startup run. Followed-person, activity
 selection, and provider-policy edits do not reset the timer; a later run uses
-the current saved values.
+the current saved values. At execution time, reread the authoritative followed
+people and activity selection.
+
+Document visibility does not pause or reset the periodic timer. Periodic sync
+continues while Obsidian Desktop is open, including when its window is
+minimized or hidden.
 
 While settings are in recovery, periodic work is not ready and no timer time
 accumulates. After recovery succeeds and the saved enabled setting becomes
@@ -78,18 +84,20 @@ still take precedence, and skipped ticks do not retry early.
 
 After an ordinary periodic success or failure, keep the interval cadence from
 the time it became active; do not schedule a retry from the result. A manual
-Sync One or Sync All does not reset the due time. If a periodic tick occurs
-while another operation owns the mutation boundary, skip that tick. If a sync
-lasts across a due tick, discard that elapsed tick and schedule the next full
-interval from when the application is ready again.
+Sync One or Sync All does not reset the due time. If a due callback is processed
+while another operation owns the mutation boundary, record the busy result,
+do not queue a sync, and start one full interval after the shared guard becomes
+idle. If a sync lasts across a due callback, apply this busy rule.
 
 Measure interval passage with a monotonic clock. Persisted status timestamps
 use the canonical UTC millisecond representation from `settings.md`; wall-clock
-changes do not shorten or extend the active interval. On suspend/resume or a
-long-running sync, discard any elapsed timer backlog and schedule the next
-period from the time the plugin is ready to schedule again. Do not run a burst
-of missed ticks or immediately catch up one missed run. Clock changes affect
-displayed timestamps only.
+changes do not shorten or extend the active interval. If the monotonic clock
+pauses during operating-system sleep, continue the remaining interval after
+wake. If monotonic time advances past a due time during sleep, run one eligible
+periodic trigger after wake, discard elapsed periods, then wait one full
+interval before the next trigger. This also prevents a delayed callback near
+the next cadence boundary from causing two runs close together. Never replay a
+backlog or create a burst. Clock changes affect displayed timestamps only.
 
 Unload or loss of readiness stops future timer callbacks and prevents new
 provider requests. Check the lifecycle token before every request and retry,

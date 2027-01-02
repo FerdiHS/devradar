@@ -460,6 +460,9 @@ describe('DevRadarSettingTab declarative settings UI', () => {
 			expect(rows.find((row) => row.name === name)?.searchable).not.toBe(
 				false,
 			);
+		expect(
+			rows.find((row) => row.name === 'Periodic Sync All')?.desc,
+		).toContain('including when its window is minimized or hidden.');
 
 		const startup = allElements(
 			renderedDefinition(view.tab, 'Sync on startup', rows),
