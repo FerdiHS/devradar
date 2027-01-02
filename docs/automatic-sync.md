@@ -13,8 +13,9 @@ Automated synchronization has two independent Desktop-only options:
 - **Sync on startup** runs Sync All at most once after the plugin becomes ready
   during each plugin lifecycle.
 - **Periodic Sync All** runs at one selected interval while the plugin remains
-  ready. Choices are 30 minutes, 1 hour, 2 hours, or 4 hours. The interval is
-  one hour when enabled for the first time.
+  ready and the Obsidian document is visible. Hiding the window pauses it;
+  showing it starts a fresh interval. Choices are 30 minutes, 1 hour, 2 hours,
+  or 4 hours. The interval is one hour when enabled for the first time.
 
 Both options are disabled for new and migrated settings. They use the current
 followed people, tracking starts, note paths, and global activity-family
